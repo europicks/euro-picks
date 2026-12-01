@@ -381,17 +381,34 @@ def run_basketnews_availability_archive():
         elif re.search(r"not included in official euroleague roster|deregistered", low): status = "not_in_roster"
         elif re.search(r"doubtful|uncertain|questionable|game.time", low): status = "uncertain"
         if not status: continue
-        out_rows.append({
-            "competition": "EuroLeague", "player_id": player["id"], "team_id": team_context["id"],
-            "round_number": current_round, "status": status, "reason": line[:1000],
-            "source": "basketnews", "source_url": used_url,
-            "reported_at": datetime.now(timezone.utc).isoformat(),
-        })
+
+        # BasketNews' current-round status often includes historical availability
+        # in the comments, e.g. "DNP in Rounds 13-14". Archive those exact past
+        # rounds as confirmed non-appearances too; do not mark the current round
+        # absent merely because the status is uncertain.
+        historical_rounds = set()
+        for match in re.finditer(r"DNP\s+in\s+Rounds?\s+(\d+)(?:\s*[-–]\s*(\d+))?", line, re.I):
+            first = int(match.group(1))
+            last = int(match.group(2) or first)
+            if 1 <= first <= last <= 40:
+                historical_rounds.update(range(first, last + 1))
+        for match in re.finditer(r"(?:Ruled\s+)?out\s+for\s+Round\s+(\d+)", line, re.I):
+            historical_rounds.add(int(match.group(1)))
+
+        reported_rounds = sorted(historical_rounds) if historical_rounds else [current_round]
+        archived_status = "out" if historical_rounds else status
+        for report_round in reported_rounds:
+            out_rows.append({
+                "competition": "EuroLeague", "player_id": player["id"], "team_id": team_context["id"],
+                "round_number": report_round, "status": archived_status, "reason": line[:1000],
+                "source": "basketnews", "source_url": used_url,
+                "reported_at": datetime.now(timezone.utc).isoformat(),
+            })
     if out_rows:
         sb.table("player_availability").upsert(
             out_rows, on_conflict="competition,player_id,team_id,round_number,source"
         ).execute()
-    logging.info("BasketNews availability archive: stored %d rows for Round %s", len(out_rows), current_round)
+    logging.info("BasketNews availability archive: parsed %d table rows; stored %d availability rows for current report Round %s", len(rows), len(out_rows), current_round)
 
 def main():
     # GitHub Actions cron is UTC and does not support Europe/Belgrade DST.
