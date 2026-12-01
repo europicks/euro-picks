@@ -92,9 +92,14 @@ def show_absence_impact(sb_client, selected_player_name):
         availability_rows = []
         try:
             availability_rows = (sb_client.table("player_availability")
-                .select("player_id,team_id,round_number,status,reason,source,reported_at")
-                .eq("competition", "EuroLeague").limit(10000).execute().data or [])
+                .select("competition,player_id,team_id,round_number,status,reason,source,reported_at")
+                .limit(10000).execute().data or [])
+            availability_rows = [
+                row for row in availability_rows
+                if str(row.get("competition") or "").strip().lower() == "euroleague"
+            ]
         except Exception:
+            # Arhiva nije obavezna za prikaz nastupa potvrđenih boxscore podacima.
             availability_rows = []
 
         target_team_by_game = {gid: row.get("team_id") for gid, row in target_by_game.items()}
@@ -110,9 +115,6 @@ def show_absence_impact(sb_client, selected_player_name):
         for row in availability_rows:
             if row.get("team_id") in set(target_team_by_game.values()) and row.get("player_id"):
                 teammate_ids.add(row["player_id"])
-
-        if not availability_rows:
-            st.caption("Arhiva povreda još nema učitanih zapisa za EuroLeague. Proveri da li je SQL tabela kreirana i da li je GitHub Action uspešno arhivirao BasketNews izveštaj.")
 
         if not teammate_ids:
             st.info("Nema evidentiranih saigrača u dostupnim boxscore podacima.")
@@ -202,11 +204,6 @@ def show_absence_impact(sb_client, selected_player_name):
         c3.metric("RAZLIKA (BEZ − SA)", f"{difference:+.1f}" if difference is not None else "—")
         if avg_with is None or avg_without is None:
             st.info("Nema dovoljno potvrđenih utakmica za obe situacije.")
-        if unknown_games:
-            st.caption(
-                f"{unknown_games} utakmica nije uključeno jer status saigrača nije potvrđen "
-                "u dostupnim SportAPI/SofaScore podacima. Ne tretiramo nepoznat status kao odsustvo."
-            )
     except Exception as exc:
         st.warning(f"Analiza trenutno nije dostupna: {exc}")
 
