@@ -10,6 +10,7 @@ import unicodedata
 import os
 import sys
 import time
+from html.parser import HTMLParser
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -280,6 +281,118 @@ def run_sofascore_enrichment():
     logging.info("SofaScore enrichment: %d rows, %d matched games, %d unmatched events", len(unique), matched, unmatched)
 
 
+
+# --- BasketNews injury report archive (best-effort, source snapshots) ---
+BASKETNEWS_REPORT_URL = "https://basketnews.com/news-212393-euroleague-injury-report-updated.html"
+BASKETNEWS_PAGE_URL = "https://basketnews.com/leagues/25-euroleague/injured.html"
+
+class _BNTableParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.rows, self.row, self.cell = [], None, None
+        self.in_cell = False
+    def handle_starttag(self, tag, attrs):
+        if tag == "tr": self.row = []
+        elif tag in ("td", "th") and self.row is not None:
+            self.cell = []
+            self.in_cell = True
+    def handle_data(self, data):
+        if self.in_cell and self.cell is not None:
+            value = " ".join(str(data).split())
+            if value: self.cell.append(value)
+    def handle_endtag(self, tag):
+        if tag in ("td", "th") and self.in_cell:
+            self.row.append(" ".join(self.cell or []))
+            self.cell, self.in_cell = None, False
+        elif tag == "tr" and self.row is not None:
+            if self.row: self.rows.append(self.row)
+            self.row = None
+
+
+def basketnews_norm(value):
+    value = unicodedata.normalize("NFKD", str(value or ""))
+    value = "".join(c for c in value if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]", "", value.lower())
+
+
+def run_basketnews_availability_archive():
+    """Archive explicit OUT / injury report rows; never infer from a missing boxscore row."""
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; EURO-PICKS/1.0)",
+               "Accept": "text/html,application/xhtml+xml", "Referer": "https://basketnews.com/"}
+    page = None
+    used_url = None
+    for url in (BASKETNEWS_REPORT_URL, BASKETNEWS_PAGE_URL):
+        try:
+            response = requests.get(url, headers=headers, timeout=(10, 30))
+            if response.status_code in (403, 429):
+                logging.warning("BasketNews blocked request (%s) for %s", response.status_code, url)
+                continue
+            response.raise_for_status()
+            if len(response.text) > 5000:
+                page, used_url = response.text, url
+                break
+        except Exception as exc:
+            logging.warning("BasketNews report unavailable at %s: %s", url, exc)
+    if not page:
+        logging.warning("BasketNews availability archive skipped; no source page could be fetched")
+        return
+
+    parser = _BNTableParser()
+    parser.feed(page)
+    rows = parser.rows
+    # Current report tables normally expose player, status, round and comments.
+    # Team headings are retained as context for following rows.
+    teams = sb.table("teams").select("id,name").limit(1000).execute().data or []
+    players = sb.table("players").select("id,full_name").limit(5000).execute().data or []
+    team_lookup = {basketnews_norm(t.get("name")): t for t in teams}
+    player_lookup = {basketnews_norm(p.get("full_name")): p for p in players}
+    team_names = sorted([(name, row) for name, row in team_lookup.items() if name], key=lambda x: len(x[0]), reverse=True)
+    player_names = sorted([(name, row) for name, row in player_lookup.items() if name], key=lambda x: len(x[0]), reverse=True)
+
+    # Flatten table cells and extract only rows with an explicit player and status.
+    # Team association is determined from the surrounding table/header text.
+    text_rows = [" ".join(r) for r in rows if r]
+    full_text = "\n".join(text_rows)
+    current_round = None
+    round_match = re.search(r"Round\s+(\d+)", full_text, re.I)
+    if round_match: current_round = int(round_match.group(1))
+    if not current_round:
+        logging.warning("BasketNews page had no readable round number; no availability rows stored")
+        return
+
+    team_context = None
+    out_rows = []
+    for cells in rows:
+        line = " ".join(cells)
+        if not line: continue
+        normalized_line = basketnews_norm(line)
+        for name, team in team_names:
+            if name and name in normalized_line:
+                team_context = team
+                break
+        if not team_context: continue
+        player = next((p for name, p in player_names if name and name in normalized_line), None)
+        if not player: continue
+        low = line.lower()
+        status = None
+        if re.search(r"\bout\b", low): status = "out"
+        elif re.search(r"\binjured\b|injury|surgery|strain|tear|fracture|sprain|illness", low): status = "injured"
+        elif re.search(r"suspend", low): status = "suspended"
+        elif re.search(r"not included in official euroleague roster|deregistered", low): status = "not_in_roster"
+        elif re.search(r"doubtful|uncertain|questionable|game.time", low): status = "uncertain"
+        if not status: continue
+        out_rows.append({
+            "competition": "EuroLeague", "player_id": player["id"], "team_id": team_context["id"],
+            "round_number": current_round, "status": status, "reason": line[:1000],
+            "source": "basketnews", "source_url": used_url,
+            "reported_at": datetime.now(timezone.utc).isoformat(),
+        })
+    if out_rows:
+        sb.table("player_availability").upsert(
+            out_rows, on_conflict="competition,player_id,team_id,round_number,source"
+        ).execute()
+    logging.info("BasketNews availability archive: stored %d rows for Round %s", len(out_rows), current_round)
+
 def main():
     # GitHub Actions cron is UTC and does not support Europe/Belgrade DST.
     # The workflow schedules 22:00 and 23:00 UTC; only the run that lands
@@ -472,6 +585,11 @@ def main():
     except Exception as exc:
         # SofaScore is secondary: a block or schema/API change must not undo SportAPI data.
         logging.exception("SofaScore enrichment failed; SportAPI refresh remains successful: %s", exc)
+
+    try:
+        run_basketnews_availability_archive()
+    except Exception as exc:
+        logging.exception("BasketNews availability archive failed; core refresh remains successful: %s", exc)
 
 
 if __name__ == "__main__":
