@@ -10,7 +10,7 @@ import extra_streamlit_components as stx
 
 
 
-# --- EURO PICKS: analiza uticaja odsutnih saigraca (ugradjeno u app.py) ---
+# --- EURO PICKS: poređenje poena sa saigračem i bez njega ---
 def _ep_absence_chunks(values, size=100):
     values = list(dict.fromkeys(v for v in values if v))
     for start in range(0, len(values), size):
@@ -34,7 +34,7 @@ def _ep_absence_number(value):
 
 
 def show_absence_impact(sb_client, selected_player_name):
-    """Poredi statistiku izabranog igrača kroz sve istorijske nastupe saigrača."""
+    """Poredi poene izabranog igrača kada je izabrani saigrač igrao i kada nije."""
     st.subheader("Poeni sa saigračem i bez njega")
     try:
         players = (sb_client.table("players").select("id,full_name")
@@ -44,52 +44,60 @@ def show_absence_impact(sb_client, selected_player_name):
             st.info("Nema povezanih utakmica za izabranog igrača.")
             return
 
+        # SportAPI ostaje kanonski izvor poena igrača koji analiziramo.
         target_rows = _ep_absence_fetch(
             sb_client, "player_boxscores",
-            "game_id,player_id,team_id,minutes,pts,reb,ast,tpm,pir,dnp_reason,source",
+            "game_id,player_id,team_id,minutes,pts,dnp_reason,source",
             "player_id", target_ids
         )
-        # SportAPI is the canonical season-wide source for both appearances and DNP.
-        target_rows = [r for r in target_rows if r.get("game_id") and str(r.get("source") or "").lower() == "sportapi"]
+        target_rows = [
+            r for r in target_rows
+            if r.get("game_id")
+            and str(r.get("source") or "").lower() == "sportapi"
+            and not r.get("dnp_reason")
+            and (_ep_absence_number(r.get("minutes")) or 0) > 0
+        ]
         game_ids = list(dict.fromkeys(r["game_id"] for r in target_rows))
         if not game_ids:
-            st.info("Nema sačuvanih utakmica za izabranog igrača.")
+            st.info("Nema sačuvanih odigranih utakmica za izabranog igrača.")
             return
 
         games = _ep_absence_fetch(
             sb_client, "games", "id,start_time,home_team_id,away_team_id", "id", game_ids
         )
         game_map = {g["id"]: g for g in games}
-        source_rank = {"sportapi": 0, "sofascore": 1}
         target_by_game = {}
         for row in target_rows:
-            if row.get("dnp_reason") or row.get("game_id") not in game_map:
-                continue
             gid = row["game_id"]
+            if gid not in game_map:
+                continue
             old = target_by_game.get(gid)
-            if old is None or source_rank.get(str(row.get("source") or "").lower(), 9) < source_rank.get(str(old.get("source") or "").lower(), 9):
+            if old is None or _ep_absence_number(row.get("pts")) is not None:
                 target_by_game[gid] = row
 
         if not target_by_game:
-            st.info("Nema odigranih utakmica izabranog igrača.")
+            st.info("Nema odigranih utakmica izabranog igrača sa kompletnim podacima.")
             return
 
+        # Učitavamo oba izvora: SportAPI za istorijske boxscore/DNP redove,
+        # SofaScore za eksplicitne missingPlayers zapise i potvrđene nastupe.
         all_rows = _ep_absence_fetch(
             sb_client, "player_boxscores",
-            "game_id,player_id,team_id,minutes,pts,reb,ast,tpm,pir,dnp_reason,source",
+            "game_id,player_id,team_id,minutes,dnp_reason,source",
             "game_id", list(target_by_game), limit=10000
         )
-        all_rows = [r for r in all_rows if str(r.get("source") or "").lower() == "sportapi"]
         target_team_by_game = {gid: row.get("team_id") for gid, row in target_by_game.items()}
         teammate_ids = set()
         for row in all_rows:
             gid = row.get("game_id")
-            if (gid in target_team_by_game and row.get("player_id") not in target_ids
-                    and row.get("team_id") == target_team_by_game[gid] and row.get("player_id")):
+            if (gid in target_team_by_game
+                    and row.get("player_id") not in target_ids
+                    and row.get("team_id") == target_team_by_game[gid]
+                    and row.get("player_id")):
                 teammate_ids.add(row["player_id"])
 
         if not teammate_ids:
-            st.info("Nema evidentiranih saigrača u istorijskim boxscore podacima.")
+            st.info("Nema evidentiranih saigrača u dostupnim boxscore podacima.")
             return
 
         name_rows = _ep_absence_fetch(sb_client, "players", "id,full_name", "id", list(teammate_ids))
@@ -98,54 +106,56 @@ def show_absence_impact(sb_client, selected_player_name):
         for pid in teammate_ids:
             name_to_ids.setdefault(names.get(pid, pid), set()).add(pid)
         choices = sorted(name_to_ids)
-        chosen = st.selectbox("Izaberi saigrača za poređenje", choices, key="ep_absence_teammate_history")
+        chosen = st.selectbox("Izaberi saigrača za poređenje", choices,
+                              key="ep_absence_teammate_history")
         chosen_ids = name_to_ids[chosen]
 
-        stat_choice = st.selectbox(
-            "Statistika za poređenje",
-            ["Poeni", "Skokovi", "Asistencije", "Trojke", "PIR", "PRA"],
-            key="ep_absence_stat_history"
-        )
-        stat_cols = {
-            "Poeni": ("pts",), "Skokovi": ("reb",), "Asistencije": ("ast",),
-            "Trojke": ("tpm",), "PIR": ("pir",), "PRA": ("pts", "reb", "ast")
-        }
-
+        # Jedan igrač može imati redove iz oba izvora. Nastup ima prednost
+        # nad DNP zapisom; odsustvo bez eksplicitnog zapisa ostaje nepoznato.
         states = {}
         for row in all_rows:
             if row.get("player_id") not in chosen_ids:
                 continue
             gid = row.get("game_id")
-            state = states.setdefault(gid, set())
-            if row.get("dnp_reason"):
-                state.add("dnp")
-            elif (_ep_absence_number(row.get("minutes")) or 0) > 0:
-                state.add("played")
+            state = states.setdefault(gid, {"played": False, "dnp": False})
+            if (_ep_absence_number(row.get("minutes")) or 0) > 0:
+                state["played"] = True
+            elif row.get("dnp_reason"):
+                state["dnp"] = True
 
-        without_values, with_values = [], []
+        with_values, without_values = [], []
+        unknown_games = 0
         for gid, target in target_by_game.items():
-            status_set = states.get(gid, set())
-            # Conflicting or missing evidence is deliberately excluded.
-            if status_set not in ({"dnp"}, {"played"}):
-                continue
-            values = [_ep_absence_number(target.get(col)) for col in stat_cols[stat_choice]]
-            if any(value is None for value in values):
-                continue
-            value = sum(values)
-            if status_set == {"dnp"}:
-                without_values.append(value)
+            state = states.get(gid)
+            if state and state["played"]:
+                teammate_played = True
+            elif state and state["dnp"]:
+                teammate_played = False
             else:
-                with_values.append(value)
+                unknown_games += 1
+                continue
+
+            points = _ep_absence_number(target.get("pts"))
+            if points is None:
+                continue
+            (with_values if teammate_played else without_values).append(points)
 
         avg_with = sum(with_values) / len(with_values) if with_values else None
         avg_without = sum(without_values) / len(without_values) if without_values else None
-        c1, c2 = st.columns(2)
+        c1, c2, c3 = st.columns(3)
         c1.metric("SA SAIGRAČEM", f"{avg_with:.1f}" if avg_with is not None else "—",
                   f"{len(with_values)} utakmica")
         c2.metric("BEZ SAIGRAČA", f"{avg_without:.1f}" if avg_without is not None else "—",
                   f"{len(without_values)} utakmica")
+        difference = avg_without - avg_with if avg_with is not None and avg_without is not None else None
+        c3.metric("RAZLIKA (BEZ − SA)", f"{difference:+.1f}" if difference is not None else "—")
         if avg_with is None or avg_without is None:
-            st.info("Nema dovoljno potvrđenih istorijskih utakmica za obe situacije.")
+            st.info("Nema dovoljno potvrđenih utakmica za obe situacije.")
+        if unknown_games:
+            st.caption(
+                f"{unknown_games} utakmica nije uključeno jer status saigrača nije potvrđen "
+                "u dostupnim SportAPI/SofaScore podacima. Ne tretiramo nepoznat status kao odsustvo."
+            )
     except Exception as exc:
         st.warning(f"Analiza trenutno nije dostupna: {exc}")
 
@@ -1252,37 +1262,18 @@ with tabs[0]:
     chart_recent = chart_df.tail(10).copy()
     chart_recent["date_label"] = chart_recent["date"].dt.strftime("%d.%m")
     metric_col = stat_map[chart_stat]
-    # Jedan Plotly trace cuva isto poravnanje datuma, stubica i oznaka.
-    # Ranije je color="bar_color" delio podatke u vise trace-ova, a zatim se
-    # celokupan niz oznaka dodeljivao svakom trace-u, pa su brojevi bili pogresni.
-    chart_values = pd.to_numeric(chart_recent[metric_col], errors="coerce").fillna(0)
-    chart_mean = float(chart_values.mean()) if len(chart_values) else 0.0
-    chart_colors = [
-        "#ff8a00" if value >= chart_mean else "#777777"
-        for value in chart_values.tolist()
-    ]
-    fig = px.bar(
-        chart_recent,
-        x="date_label",
-        y=metric_col,
-        title=f"{chosen_player} – {chart_stat.upper()} • POSLEDNJIH 10 UTAKMICA",
-        hover_data=["opponent", "team", "min"],
-    )
-    fig.update_traces(
-        marker_color=chart_colors,
-        marker_line_width=0,
-        text=chart_values.tolist(),
-        texttemplate="%{y:.0f}",
-        textposition="outside",
-        cliponaxis=False,
-    )
+    chart_recent["bar_color"] = chart_recent[metric_col].apply(lambda v: "#ff8a00" if v >= chart_recent[metric_col].mean() else "#777777")
+    fig = px.bar(chart_recent, x="date_label", y=metric_col,
+                 title=f"{chosen_player} – {chart_stat.upper()} • POSLEDNJIH 10 UTAKMICA",
+                 hover_data=["opponent", "team", "min"], color="bar_color",
+                 color_discrete_map={"#ff8a00":"#ff8a00", "#777777":"#777777"})
+    fig.update_traces(marker_line_width=0, text=chart_recent[metric_col], textposition="outside")
     threshold = float(chart_recent[metric_col].mean()) if len(chart_recent) else 0
     fig.add_hline(y=threshold, line_color="#f3f3f3", line_width=1.5,
                   annotation_text=f"Prosek {threshold:.1f}", annotation_position="top left")
     fig.update_layout(template="plotly_dark", paper_bgcolor="#101114", plot_bgcolor="#101114",
                       font_color="#eaf1ff", showlegend=False, margin=dict(l=10,r=10,t=55,b=10),
-                      xaxis_title="Datum", yaxis_title=chart_stat,
-                      yaxis_tickformat=".0f")
+                      xaxis_title="Datum", yaxis_title=chart_stat)
     st.plotly_chart(fig, use_container_width=True)
 
     st.markdown("#### Prosek po lokaciji")
