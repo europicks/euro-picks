@@ -35,10 +35,6 @@ def _ep_absence_number(value):
 def show_absence_impact(sb_client, selected_player_name):
     """Compare target stats when a selected teammate played vs did not appear."""
     st.subheader("🧩 Analiza poena sa i bez saigrača")
-    st.caption(
-        "BEZ SAIGRAČA znači da izabrani igrač nije nastupio u utakmici, "
-        "bez obzira na razlog odsustva. Ne tražimo DNP razlog."
-    )
     try:
         players = (sb_client.table("players").select("id,full_name")
                    .ilike("full_name", str(selected_player_name)).limit(30).execute().data or [])
@@ -142,10 +138,6 @@ def show_absence_impact(sb_client, selected_player_name):
             f"{avg_without:.1f}" if avg_without is not None else "—",
             f"{len(without_values)} utakmica"
         )
-        if avg_with is not None and avg_without is not None:
-            st.metric("RAZLIKA (BEZ − SA)", f"{avg_without - avg_with:+.1f}")
-        else:
-            st.info("Nema dovoljno utakmica za obe grupe.")
     except Exception as exc:
         st.warning(f"Analiza poena trenutno nije dostupna: {exc}")
 
@@ -894,18 +886,34 @@ with tabs[0]:
     chart_recent = chart_df.tail(10).copy()
     chart_recent["date_label"] = chart_recent["date"].dt.strftime("%d.%m")
     metric_col = stat_map[chart_stat]
-    chart_recent["bar_color"] = chart_recent[metric_col].apply(lambda v: "#ff8a00" if v >= chart_recent[metric_col].mean() else "#f20d1b")
-    fig = px.bar(chart_recent, x="date_label", y=metric_col,
-                 title=f"{chosen_player} – {chart_stat.upper()} • POSLEDNJIH 10 UTAKMICA",
-                 hover_data=["opponent", "team", "min"], color="bar_color",
-                 color_discrete_map={"#ff8a00":"#ff8a00", "#f20d1b":"#f20d1b"})
-    fig.update_traces(marker_line_width=0, text=chart_recent[metric_col], textposition="outside")
-    threshold = float(chart_recent[metric_col].mean()) if len(chart_recent) else 0
+    chart_recent[metric_col] = pd.to_numeric(chart_recent[metric_col], errors="coerce")
+    chart_recent = chart_recent.dropna(subset=[metric_col]).copy()
+    chart_mean = float(chart_recent[metric_col].mean()) if not chart_recent.empty else 0.0
+    bar_colors = [
+        "#ff8a00" if value >= chart_mean else "#f20d1b"
+        for value in chart_recent[metric_col].tolist()
+    ]
+    fig = px.bar(
+        chart_recent,
+        x="date_label",
+        y=metric_col,
+        title=f"{chosen_player} – {chart_stat.upper()} • POSLEDNJIH 10 UTAKMICA",
+        hover_data=["opponent", "team", "min"],
+    )
+    fig.update_traces(
+        marker_color=bar_colors,
+        marker_line_width=0,
+        text=chart_recent[metric_col],
+        texttemplate="%{y:.0f}",
+        textposition="outside",
+        cliponaxis=False,
+    )
+    threshold = chart_mean
     fig.add_hline(y=threshold, line_color="#f3f3f3", line_width=1.5,
                   annotation_text=f"Prosek {threshold:.1f}", annotation_position="top left")
     fig.update_layout(template="plotly_dark", paper_bgcolor="#101114", plot_bgcolor="#101114",
                       font_color="#f2f2f2", showlegend=False, margin=dict(l=10,r=10,t=55,b=10),
-                      xaxis_title="Datum", yaxis_title=chart_stat)
+                      xaxis_title="Datum", yaxis_title=chart_stat, yaxis_tickformat=".0f")
     st.plotly_chart(fig, use_container_width=True)
 
     st.markdown("#### Prosek po lokaciji")
