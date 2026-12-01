@@ -86,6 +86,17 @@ def show_absence_impact(sb_client, selected_player_name):
             "game_id,player_id,team_id,minutes,dnp_reason,source",
             "game_id", list(target_by_game), limit=10000
         )
+        # Archived injury/availability reports (BasketNews) can identify players
+        # who were completely absent from the official boxscore. The report is
+        # matched by team + round, not by assuming every omitted player was out.
+        availability_rows = []
+        try:
+            availability_rows = (sb_client.table("player_availability")
+                .select("player_id,team_id,round_number,status,reason,source,reported_at")
+                .eq("competition", "EuroLeague").limit(10000).execute().data or [])
+        except Exception:
+            availability_rows = []
+
         target_team_by_game = {gid: row.get("team_id") for gid, row in target_by_game.items()}
         teammate_ids = set()
         for row in all_rows:
@@ -94,6 +105,10 @@ def show_absence_impact(sb_client, selected_player_name):
                     and row.get("player_id") not in target_ids
                     and row.get("team_id") == target_team_by_game[gid]
                     and row.get("player_id")):
+                teammate_ids.add(row["player_id"])
+
+        for row in availability_rows:
+            if row.get("team_id") in set(target_team_by_game.values()) and row.get("player_id"):
                 teammate_ids.add(row["player_id"])
 
         if not teammate_ids:
@@ -123,10 +138,43 @@ def show_absence_impact(sb_client, selected_player_name):
             elif row.get("dnp_reason"):
                 state["dnp"] = True
 
+        # Build a conservative team-game sequence. Availability reports are tied
+        # to their explicit report round; only exact round matches are applied.
+        team_game_round = {}
+        team_game_rows = _ep_absence_fetch(
+            sb_client, "games", "id,start_time,home_team_id,away_team_id",
+            "home_team_id", list(set(target_team_by_game.values())), limit=10000
+        )
+        # Include games where the analyzed player's team was the away team too.
+        away_rows = _ep_absence_fetch(
+            sb_client, "games", "id,start_time,home_team_id,away_team_id",
+            "away_team_id", list(set(target_team_by_game.values())), limit=10000
+        )
+        all_team_games = {g["id"]: g for g in (team_game_rows + away_rows)}
+        for team_id in set(target_team_by_game.values()):
+            ordered = [g for g in all_team_games.values()
+                       if team_id in (g.get("home_team_id"), g.get("away_team_id")) and g.get("start_time")]
+            ordered.sort(key=lambda g: str(g.get("start_time")))
+            for round_no, game in enumerate(ordered, start=1):
+                team_game_round[(team_id, game["id"])] = round_no
+
+        availability_by_player_team_round = {}
+        for arow in availability_rows:
+            key = (arow.get("player_id"), arow.get("team_id"), arow.get("round_number"))
+            availability_by_player_team_round[key] = arow
+
         with_values, without_values = [], []
         unknown_games = 0
         for gid, target in target_by_game.items():
             state = states.get(gid)
+            if not (state and (state["played"] or state["dnp"])):
+                team_id = target_team_by_game.get(gid)
+                round_no = team_game_round.get((team_id, gid))
+                for pid in chosen_ids:
+                    archived = availability_by_player_team_round.get((pid, team_id, round_no))
+                    if archived and str(archived.get("status") or "").lower() in {"out", "injured", "suspended", "not_in_roster"}:
+                        state = {"played": False, "dnp": True}
+                        break
             if state and state["played"]:
                 teammate_played = True
             elif state and state["dnp"]:
