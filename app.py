@@ -111,6 +111,9 @@ def show_absence_impact(sb_client, selected_player_name):
             if row.get("team_id") in set(target_team_by_game.values()) and row.get("player_id"):
                 teammate_ids.add(row["player_id"])
 
+        if not availability_rows:
+            st.caption("Arhiva povreda još nema učitanih zapisa za EuroLeague. Proveri da li je SQL tabela kreirana i da li je GitHub Action uspešno arhivirao BasketNews izveštaj.")
+
         if not teammate_ids:
             st.info("Nema evidentiranih saigrača u dostupnim boxscore podacima.")
             return
