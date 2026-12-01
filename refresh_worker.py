@@ -27,7 +27,7 @@ if not all([API_KEY, SB_URL, SB_SERVICE]):
 API = "https://sportapi.ai/api/basketball"
 HEADERS = {"X-Api-Key": API_KEY}
 SOURCE = "sportapi"
-INGESTION_VERSION = "v3_shooting_dnp_backfill"
+INGESTION_VERSION = "v4_teammate_absence_backfill"
 sb = create_client(SB_URL, SB_SERVICE)
 
 
@@ -83,33 +83,35 @@ def is_euroleague(league):
 
 
 def already_has_current_boxscore(game_id):
-    """Skip only after this version's expanded player rows were ingested."""
-    result = (sb.table("player_boxscores").select("player_id")
-              .eq("game_id", f"sportapi:game:{game_id}")
+    """Skip only when this version has rows for both teams, not just one player."""
+    game_key = f"sportapi:game:{game_id}"
+    game_result = (sb.table("games").select("home_team_id,away_team_id")
+                   .eq("id", game_key).limit(1).execute())
+    if not game_result.data:
+        return False
+    game = game_result.data[0]
+    expected_teams = {game.get("home_team_id"), game.get("away_team_id")} - {None}
+    if len(expected_teams) != 2:
+        return False
+
+    result = (sb.table("player_boxscores").select("player_id,team_id")
+              .eq("game_id", game_key)
               .eq("ingestion_version", INGESTION_VERSION)
-              .limit(1).execute())
-    return bool(result.data)
+              .limit(100).execute())
+    rows = result.data or []
+    counts = {team_id: set() for team_id in expected_teams}
+    for row in rows:
+        team_id, player_id = row.get("team_id"), row.get("player_id")
+        if team_id in counts and player_id:
+            counts[team_id].add(player_id)
+
+    # A real basketball game must have at least five player records per side.
+    # This prevents a single partial row from permanently marking a game done.
+    return all(len(counts[team_id]) >= 5 for team_id in expected_teams)
 
 
 def as_number(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
-
-
-def official_round_number(game):
-    """Read only an explicit round supplied by SportAPI; never infer from dates."""
-    for key in ("round", "round_number", "roundNumber"):
-        value = game.get(key)
-        if isinstance(value, dict):
-            value = value.get("number") or value.get("round")
-        if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 40:
-            return value
-        if value is not None:
-            match = re.search(r"\\b(?:round\\s*)?(\\d{1,2})\\b", str(value), re.I)
-            if match:
-                number = int(match.group(1))
-                if 1 <= number <= 40:
-                    return number
-    return None
 
 
 
@@ -574,7 +576,6 @@ def main():
             })
 
     finished = []
-    games_without_round = 0
     for game in games_by_id.values():
         league = game.get("league") or {}
         lid = str(league.get("id"))
@@ -588,21 +589,14 @@ def main():
                     "name": team.get("name") or str(team["id"]),
                     "country": None, "source": SOURCE, "source_team_id": str(team["id"]),
                 })
-        game_row = {
+        game_rows.append({
             "id": f"sportapi:game:{game['id']}", "competition_season_id": season_id,
             "start_time": game.get("start"),
             "home_team_id": f"sportapi:team:{home['id']}" if home.get("id") is not None else None,
             "away_team_id": f"sportapi:team:{away['id']}" if away.get("id") is not None else None,
             "home_score": home.get("score"), "away_score": away.get("score"),
             "status": game.get("status"), "source": SOURCE,
-        }
-        explicit_round = official_round_number(game)
-        # Do not overwrite an existing round with NULL when the API omits it.
-        if explicit_round is not None:
-            game_row["round_number"] = explicit_round
-        else:
-            games_without_round += 1
-        game_rows.append(game_row)
+        })
         if str(game.get("status", "")).upper() in ("FT", "AOT") and game.get("has_boxscore"):
             finished.append(game)
 
@@ -610,11 +604,7 @@ def main():
     upsert("competition_seasons", season_rows)
     upsert("teams", team_rows)
     upsert("games", game_rows)
-    logging.info(
-        "EuroLeague: %d games loaded; %d have explicit round numbers; %d lack round metadata; "
-        "%d finished games advertise box scores",
-        len(game_rows), len(game_rows) - games_without_round, games_without_round, len(finished)
-    )
+    logging.info("EuroLeague: %d games found across four dates; %d finished games advertise box scores", len(game_rows), len(finished))
 
     player_rows, box_rows = [], []
     fetched_games = skipped_games = dnp_count = 0
