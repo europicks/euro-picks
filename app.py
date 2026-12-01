@@ -33,6 +33,12 @@ def _ep_absence_number(value):
         return None
 
 
+def _ep_absence_norm(value):
+    value = unicodedata.normalize("NFKD", str(value or ""))
+    value = "".join(c for c in value if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]", "", value.lower())
+
+
 def show_absence_impact(sb_client, selected_player_name):
     """Poredi poene izabranog igrača kada je izabrani saigrač igrao i kada nije."""
     st.subheader("Poeni sa saigračem i bez njega")
@@ -92,17 +98,23 @@ def show_absence_impact(sb_client, selected_player_name):
         availability_rows = []
         try:
             availability_rows = (sb_client.table("player_availability")
-                .select("competition,player_id,team_id,round_number,status,reason,source,reported_at")
-                .limit(10000).execute().data or [])
-            availability_rows = [
-                row for row in availability_rows
-                if str(row.get("competition") or "").strip().lower() == "euroleague"
-            ]
+                .select("player_id,team_id,round_number,status,reason,source,reported_at")
+                .eq("competition", "EuroLeague").limit(10000).execute().data or [])
         except Exception:
-            # Arhiva nije obavezna za prikaz nastupa potvrđenih boxscore podacima.
             availability_rows = []
 
         target_team_by_game = {gid: row.get("team_id") for gid, row in target_by_game.items()}
+        target_team_ids = {tid for tid in target_team_by_game.values() if tid}
+
+        # Team IDs can differ between imported sources even when the team is the
+        # same. Resolve IDs to normalized team names and match the archive by name.
+        archive_team_ids = {r.get("team_id") for r in availability_rows if r.get("team_id")}
+        all_team_ids = target_team_ids | archive_team_ids
+        team_rows = _ep_absence_fetch(sb_client, "teams", "id,name", "id", list(all_team_ids))
+        team_names_by_id = {r["id"]: _ep_absence_norm(r.get("name")) for r in team_rows if r.get("id")}
+        target_team_names = {team_names_by_id.get(tid) for tid in target_team_ids}
+        target_team_names.discard(None)
+
         teammate_ids = set()
         for row in all_rows:
             gid = row.get("game_id")
@@ -112,8 +124,11 @@ def show_absence_impact(sb_client, selected_player_name):
                     and row.get("player_id")):
                 teammate_ids.add(row["player_id"])
 
+        # Include archived players even if BasketNews and SportAPI stored
+        # different IDs for the same club. Team-name matching is source-neutral.
         for row in availability_rows:
-            if row.get("team_id") in set(target_team_by_game.values()) and row.get("player_id"):
+            archive_team_name = team_names_by_id.get(row.get("team_id"))
+            if archive_team_name in target_team_names and row.get("player_id"):
                 teammate_ids.add(row["player_id"])
 
         if not teammate_ids:
@@ -130,11 +145,27 @@ def show_absence_impact(sb_client, selected_player_name):
                               key="ep_absence_teammate_history")
         chosen_ids = name_to_ids[chosen]
 
+        # Resolve archive player IDs to names as well. This handles duplicate
+        # player records created by different data providers.
+        availability_player_ids = {r.get("player_id") for r in availability_rows if r.get("player_id")}
+        availability_name_rows = _ep_absence_fetch(
+            sb_client, "players", "id,full_name", "id", list(availability_player_ids)
+        )
+        availability_names = {
+            r["id"]: _ep_absence_norm(r.get("full_name"))
+            for r in availability_name_rows if r.get("id")
+        }
+        chosen_norm = _ep_absence_norm(chosen)
+        matched_chosen_ids = set(chosen_ids)
+        matched_chosen_ids.update(
+            pid for pid, pname in availability_names.items() if pname == chosen_norm
+        )
+
         # Jedan igrač može imati redove iz oba izvora. Nastup ima prednost
         # nad DNP zapisom; odsustvo bez eksplicitnog zapisa ostaje nepoznato.
         states = {}
         for row in all_rows:
-            if row.get("player_id") not in chosen_ids:
+            if row.get("player_id") not in matched_chosen_ids:
                 continue
             gid = row.get("game_id")
             state = states.setdefault(gid, {"played": False, "dnp": False})
@@ -165,8 +196,12 @@ def show_absence_impact(sb_client, selected_player_name):
 
         availability_by_player_team_round = {}
         for arow in availability_rows:
-            key = (arow.get("player_id"), arow.get("team_id"), arow.get("round_number"))
-            availability_by_player_team_round[key] = arow
+            archive_team_name = team_names_by_id.get(arow.get("team_id"))
+            key = (arow.get("player_id"), archive_team_name, int(arow.get("round_number") or 0))
+            # Keep the most recent report for a player/team/round.
+            old = availability_by_player_team_round.get(key)
+            if old is None or str(arow.get("reported_at") or "") > str(old.get("reported_at") or ""):
+                availability_by_player_team_round[key] = arow
 
         with_values, without_values = [], []
         unknown_games = 0
@@ -174,9 +209,10 @@ def show_absence_impact(sb_client, selected_player_name):
             state = states.get(gid)
             if not (state and (state["played"] or state["dnp"])):
                 team_id = target_team_by_game.get(gid)
+                team_name = team_names_by_id.get(team_id)
                 round_no = team_game_round.get((team_id, gid))
-                for pid in chosen_ids:
-                    archived = availability_by_player_team_round.get((pid, team_id, round_no))
+                for pid in matched_chosen_ids:
+                    archived = availability_by_player_team_round.get((pid, team_name, int(round_no or 0)))
                     if archived and str(archived.get("status") or "").lower() in {"out", "injured", "suspended", "not_in_roster"}:
                         state = {"played": False, "dnp": True}
                         break
@@ -204,8 +240,8 @@ def show_absence_impact(sb_client, selected_player_name):
         c3.metric("RAZLIKA (BEZ − SA)", f"{difference:+.1f}" if difference is not None else "—")
         if avg_with is None or avg_without is None:
             st.info("Nema dovoljno potvrđenih utakmica za obe situacije.")
-    except Exception as exc:
-        st.warning(f"Analiza trenutno nije dostupna: {exc}")
+    except Exception:
+        st.info("Analiza trenutno nije dostupna. Pokušaj ponovo kasnije.")
 
 
 st.set_page_config(page_title="EURO PICKS", page_icon="🏀", layout="wide")
