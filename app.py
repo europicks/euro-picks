@@ -1272,7 +1272,7 @@ with tabs[0]:
         marker_color=chart_colors,
         marker_line_width=0,
         text=chart_values.tolist(),
-        texttemplate="%{y:g}",
+        texttemplate="%{y:.0f}",
         textposition="outside",
         cliponaxis=False,
     )
@@ -1281,7 +1281,8 @@ with tabs[0]:
                   annotation_text=f"Prosek {threshold:.1f}", annotation_position="top left")
     fig.update_layout(template="plotly_dark", paper_bgcolor="#101114", plot_bgcolor="#101114",
                       font_color="#eaf1ff", showlegend=False, margin=dict(l=10,r=10,t=55,b=10),
-                      xaxis_title="Datum", yaxis_title=chart_stat)
+                      xaxis_title="Datum", yaxis_title=chart_stat,
+                      yaxis_tickformat=".0f")
     st.plotly_chart(fig, use_container_width=True)
 
     st.markdown("#### Prosek po lokaciji")
