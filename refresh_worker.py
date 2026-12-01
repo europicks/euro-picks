@@ -341,6 +341,34 @@ def basketnews_norm(value):
     return re.sub(r"[^a-z0-9]", "", value.lower())
 
 
+def parse_basketnews_historical_rounds(line):
+    """Return every explicitly mentioned historical DNP/out round.
+
+    Handles hyphen, en/em dash, the word 'and', and optional whitespace.
+    It deliberately does not infer absences from the current report status.
+    """
+    text = str(line or "")
+    rounds = set()
+    patterns = (
+        # DNP in Rounds 1-14 / DNP Rounds 1–14 / DNP in Round 14
+        r"\bDNP\b\s*(?:in\s+)?Rounds?\s*(\d{1,2})"
+        r"(?:\s*(?:-|–|—|to|and)\s*(\d{1,2}))?",
+        # did not play / missed Rounds 1-14
+        r"\b(?:did\s+not\s+play|missed)\b\s*(?:in\s+)?Rounds?\s*(\d{1,2})"
+        r"(?:\s*(?:-|–|—|to|and)\s*(\d{1,2}))?",
+        # ruled out for Round(s) 1-14
+        r"\b(?:ruled\s+)?out\s+for\s+Rounds?\s*(\d{1,2})"
+        r"(?:\s*(?:-|–|—|to|and)\s*(\d{1,2}))?",
+    )
+    for pattern in patterns:
+        for match in re.finditer(pattern, text, re.IGNORECASE):
+            first = int(match.group(1))
+            last = int(match.group(2) or first)
+            if 1 <= first <= last <= 40:
+                rounds.update(range(first, last + 1))
+    return sorted(rounds)
+
+
 def run_basketnews_availability_archive():
     """Archive explicit OUT / injury report rows; never infer from a missing boxscore row."""
     headers = {"User-Agent": "Mozilla/5.0 (compatible; EURO-PICKS/1.0)",
@@ -420,22 +448,13 @@ def run_basketnews_availability_archive():
         # in the comments, e.g. "DNP in Rounds 13-14". Archive those exact past
         # rounds as confirmed non-appearances too; do not mark the current round
         # absent merely because the status is uncertain.
-        historical_rounds = set()
-        historical_patterns = (
-            r"DNP\s+(?:in\s+)?Rounds?\s+(\d+)(?:\s*[-–]\s*(\d+))?",
-            r"(?:did\s+not\s+play|missed)\s+(?:in\s+)?Rounds?\s+(\d+)(?:\s*(?:[-–]|and)\s*(\d+))?",
-            r"(?:ruled\s+)?out\s+for\s+Rounds?\s+(\d+)(?:\s*[-–]\s*(\d+))?",
-        )
-        for pattern in historical_patterns:
-            for match in re.finditer(pattern, line, re.I):
-                first = int(match.group(1))
-                last = int(match.group(2) or first)
-                if 1 <= first <= last <= 40:
-                    historical_rounds.update(range(first, last + 1))
-        for match in re.finditer(r"(?:Ruled\s+)?out\s+for\s+Round\s+(\d+)", line, re.I):
-            historical_rounds.add(int(match.group(1)))
-
-        reported_rounds = sorted(historical_rounds) if historical_rounds else [current_round]
+        historical_rounds = parse_basketnews_historical_rounds(line)
+        if historical_rounds:
+            logging.info(
+                "BasketNews historical DNP parsed: player=%s team=%s rounds=%s",
+                player.get("full_name"), team_for_player.get("name"), historical_rounds,
+            )
+        reported_rounds = historical_rounds if historical_rounds else [current_round]
         archived_status = "out" if historical_rounds else status
         for report_round in reported_rounds:
             out_rows.append({
