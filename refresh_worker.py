@@ -299,25 +299,39 @@ BASKETNEWS_REPORT_URL = "https://basketnews.com/news-212393-euroleague-injury-re
 BASKETNEWS_PAGE_URL = "https://basketnews.com/leagues/25-euroleague/injured.html"
 
 class _BNTableParser(HTMLParser):
+    """Keep visible cell text plus image/link labels used for team logos."""
     def __init__(self):
         super().__init__()
         self.rows, self.row, self.cell = [], None, None
         self.in_cell = False
+
     def handle_starttag(self, tag, attrs):
-        if tag == "tr": self.row = []
+        attrs = dict(attrs)
+        if tag == "tr":
+            self.row = []
         elif tag in ("td", "th") and self.row is not None:
             self.cell = []
             self.in_cell = True
+        elif self.in_cell and self.cell is not None:
+            # BasketNews often identifies a team only in its logo's alt/title.
+            for key in ("alt", "title", "aria-label", "data-team"):
+                value = attrs.get(key)
+                if value and str(value).strip():
+                    self.cell.append(" ".join(str(value).split()))
+
     def handle_data(self, data):
         if self.in_cell and self.cell is not None:
             value = " ".join(str(data).split())
-            if value: self.cell.append(value)
+            if value:
+                self.cell.append(value)
+
     def handle_endtag(self, tag):
         if tag in ("td", "th") and self.in_cell:
             self.row.append(" ".join(self.cell or []))
             self.cell, self.in_cell = None, False
         elif tag == "tr" and self.row is not None:
-            if self.row: self.rows.append(self.row)
+            if self.row:
+                self.rows.append(self.row)
             self.row = None
 
 
@@ -376,15 +390,23 @@ def run_basketnews_availability_archive():
     out_rows = []
     for cells in rows:
         line = " ".join(cells)
-        if not line: continue
+        if not line:
+            continue
         normalized_line = basketnews_norm(line)
-        for name, team in team_names:
-            if name and name in normalized_line:
-                team_context = team
-                break
-        if not team_context: continue
         player = next((p for name, p in player_names if name and name in normalized_line), None)
-        if not player: continue
+
+        # Prefer a team explicitly present in this very row (including logo alt
+        # text). Only update the carried context from a team-only/header row;
+        # never let a stale team label silently override a player's row.
+        row_team = next((team for name, team in team_names if name and name in normalized_line), None)
+        if row_team is not None:
+            if player is None:
+                team_context = row_team
+            else:
+                team_context = row_team
+        team_for_player = row_team or team_context
+        if player is None or team_for_player is None:
+            continue
         low = line.lower()
         status = None
         if re.search(r"\bout\b", low): status = "out"
@@ -399,11 +421,17 @@ def run_basketnews_availability_archive():
         # rounds as confirmed non-appearances too; do not mark the current round
         # absent merely because the status is uncertain.
         historical_rounds = set()
-        for match in re.finditer(r"DNP\s+in\s+Rounds?\s+(\d+)(?:\s*[-–]\s*(\d+))?", line, re.I):
-            first = int(match.group(1))
-            last = int(match.group(2) or first)
-            if 1 <= first <= last <= 40:
-                historical_rounds.update(range(first, last + 1))
+        historical_patterns = (
+            r"DNP\s+(?:in\s+)?Rounds?\s+(\d+)(?:\s*[-–]\s*(\d+))?",
+            r"(?:did\s+not\s+play|missed)\s+(?:in\s+)?Rounds?\s+(\d+)(?:\s*(?:[-–]|and)\s*(\d+))?",
+            r"(?:ruled\s+)?out\s+for\s+Rounds?\s+(\d+)(?:\s*[-–]\s*(\d+))?",
+        )
+        for pattern in historical_patterns:
+            for match in re.finditer(pattern, line, re.I):
+                first = int(match.group(1))
+                last = int(match.group(2) or first)
+                if 1 <= first <= last <= 40:
+                    historical_rounds.update(range(first, last + 1))
         for match in re.finditer(r"(?:Ruled\s+)?out\s+for\s+Round\s+(\d+)", line, re.I):
             historical_rounds.add(int(match.group(1)))
 
@@ -411,7 +439,7 @@ def run_basketnews_availability_archive():
         archived_status = "out" if historical_rounds else status
         for report_round in reported_rounds:
             out_rows.append({
-                "competition": "EuroLeague", "player_id": player["id"], "team_id": team_context["id"],
+                "competition": "EuroLeague", "player_id": player["id"], "team_id": team_for_player["id"],
                 "round_number": report_round, "status": archived_status, "reason": line[:1000],
                 "source": "basketnews", "source_url": used_url,
                 "reported_at": datetime.now(timezone.utc).isoformat(),
