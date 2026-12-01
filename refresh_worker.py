@@ -223,8 +223,17 @@ def run_sofascore_enrichment():
         offset += 1000
 
     events = {}
+    failed_days = []
     for day in dates:
-        payload = sofa_get(f"/sport/basketball/scheduled-events/{day}")
+        # A blocked/unavailable date must not discard events already collected
+        # or prevent later dates from being checked. SofaScore is secondary;
+        # SportAPI remains the canonical source for the refresh.
+        try:
+            payload = sofa_get(f"/sport/basketball/scheduled-events/{day}")
+        except Exception as exc:
+            failed_days.append(day)
+            logging.warning("SofaScore scheduled events unavailable for %s; continuing: %s", day, exc)
+            continue
         for event in payload.get("events", []) or []:
             tournament = event.get("tournament") or {}
             unique = tournament.get("uniqueTournament") or {}
@@ -232,6 +241,9 @@ def run_sofascore_enrichment():
                       sofa_norm(tournament.get("slug")), sofa_norm(unique.get("slug"))]
             if event.get("id") and any("euroleague" in label for label in labels):
                 events[str(event["id"])] = event
+    if failed_days:
+        logging.warning("SofaScore scheduled-events failures: %d/%d dates (%s)",
+                        len(failed_days), len(dates), ", ".join(failed_days))
 
     rows, matched, unmatched = [], 0, 0
     for event_id, event in events.items():
@@ -408,7 +420,15 @@ def run_basketnews_availability_archive():
         sb.table("player_availability").upsert(
             out_rows, on_conflict="competition,player_id,team_id,round_number,source"
         ).execute()
-    logging.info("BasketNews availability archive: parsed %d table rows; stored %d availability rows for current report Round %s", len(rows), len(out_rows), current_round)
+    archived_rounds = sorted({r["round_number"] for r in out_rows})
+    archived_statuses = {}
+    for row in out_rows:
+        archived_statuses[row["status"]] = archived_statuses.get(row["status"], 0) + 1
+    logging.info(
+        "BasketNews availability archive: parsed %d table rows; stored %d rows; "
+        "report Round %s; archived rounds %s; statuses %s",
+        len(rows), len(out_rows), current_round, archived_rounds, archived_statuses
+    )
 
 def main():
     # GitHub Actions cron is UTC and does not support Europe/Belgrade DST.
