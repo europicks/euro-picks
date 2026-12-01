@@ -69,7 +69,7 @@ def show_absence_impact(sb_client, selected_player_name):
             return
 
         games = _ep_absence_fetch(
-            sb_client, "games", "id,start_time,home_team_id,away_team_id", "id", game_ids
+            sb_client, "games", "id,start_time,home_team_id,away_team_id,round_number", "id", game_ids
         )
         game_map = {g["id"]: g for g in games}
         target_by_game = {}
@@ -174,26 +174,9 @@ def show_absence_impact(sb_client, selected_player_name):
             elif row.get("dnp_reason"):
                 state["dnp"] = True
 
-        # Build a conservative team-game sequence. Availability reports are tied
-        # to their explicit report round; only exact round matches are applied.
-        team_game_round = {}
-        team_game_rows = _ep_absence_fetch(
-            sb_client, "games", "id,start_time,home_team_id,away_team_id",
-            "home_team_id", list(set(target_team_by_game.values())), limit=10000
-        )
-        # Include games where the analyzed player's team was the away team too.
-        away_rows = _ep_absence_fetch(
-            sb_client, "games", "id,start_time,home_team_id,away_team_id",
-            "away_team_id", list(set(target_team_by_game.values())), limit=10000
-        )
-        all_team_games = {g["id"]: g for g in (team_game_rows + away_rows)}
-        for team_id in set(target_team_by_game.values()):
-            ordered = [g for g in all_team_games.values()
-                       if team_id in (g.get("home_team_id"), g.get("away_team_id")) and g.get("start_time")]
-            ordered.sort(key=lambda g: str(g.get("start_time")))
-            for round_no, game in enumerate(ordered, start=1):
-                team_game_round[(team_id, game["id"])] = round_no
-
+        # Use the official round stored with the SportAPI game record.
+        # Never infer EuroLeague rounds by counting games chronologically:
+        # postponed/double-round fixtures make that mapping unreliable.
         availability_by_player_team_round = {}
         for arow in availability_rows:
             archive_team_name = team_names_by_id.get(arow.get("team_id"))
@@ -210,8 +193,14 @@ def show_absence_impact(sb_client, selected_player_name):
             if not (state and (state["played"] or state["dnp"])):
                 team_id = target_team_by_game.get(gid)
                 team_name = team_names_by_id.get(team_id)
-                round_no = team_game_round.get((team_id, gid))
+                round_no = game_map.get(gid, {}).get("round_number")
+                try:
+                    round_no = int(round_no) if round_no is not None else None
+                except (TypeError, ValueError):
+                    round_no = None
                 for pid in matched_chosen_ids:
+                    if round_no is None:
+                        continue
                     archived = availability_by_player_team_round.get((pid, team_name, int(round_no or 0)))
                     if archived and str(archived.get("status") or "").lower() in {"out", "injured", "suspended", "not_in_roster"}:
                         state = {"played": False, "dnp": True}
@@ -240,6 +229,11 @@ def show_absence_impact(sb_client, selected_player_name):
         c3.metric("RAZLIKA (BEZ − SA)", f"{difference:+.1f}" if difference is not None else "—")
         if avg_with is None or avg_without is None:
             st.info("Nema dovoljno potvrđenih utakmica za obe situacije.")
+        if unknown_games:
+            st.caption(
+                f"{unknown_games} utakmica nije uključeno jer status saigrača nije potvrđen "
+                "ili utakmica nema pouzdano sačuvano zvanično kolo."
+            )
     except Exception:
         st.info("Analiza trenutno nije dostupna. Pokušaj ponovo kasnije.")
 
