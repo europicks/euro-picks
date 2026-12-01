@@ -26,34 +26,14 @@ def _ep_absence_fetch(sb_client, table, select, column, values, limit=10000):
 
 
 def _ep_absence_number(value):
-    """Convert boxscore numbers and basketball MM:SS minutes to numeric values."""
-    if value is None or isinstance(value, bool):
-        return None
     try:
-        return float(value)
+        return float(value) if value is not None else None
     except (TypeError, ValueError):
-        pass
-    raw = str(value).strip()
-    # Some providers store playing time as MM:SS rather than decimal minutes.
-    if ":" in raw:
-        try:
-            minutes, seconds = raw.split(":", 1)
-            return float(minutes) + float(seconds) / 60.0
-        except (TypeError, ValueError):
-            return None
-    # Also accept ISO-like durations such as PT12M34S.
-    match = re.fullmatch(r"PT(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?", raw, re.I)
-    if match:
-        return float(match.group(1) or 0) + float(match.group(2) or 0) / 60.0
-    return None
+        return None
 
 
 def show_absence_impact(sb_client, selected_player_name):
-    """Compare target stats when a selected teammate played vs did not appear.
-
-    A missing teammate boxscore row in a game where the target player appeared
-    is classified as WITHOUT the teammate, as requested.
-    """
+    """Compare target stats when a selected teammate played vs did not appear."""
     st.subheader("🧩 Analiza poena sa i bez saigrača")
     try:
         players = (sb_client.table("players").select("id,full_name")
@@ -67,7 +47,7 @@ def show_absence_impact(sb_client, selected_player_name):
             sb_client, "player_boxscores",
             "game_id,player_id,team_id,minutes,pts,dnp_reason,source",
             "player_id", target_ids)
-        # Only games in which the selected player actually appeared are included.
+        # Target must have actually played; the teammate's DNP reason is irrelevant.
         target_rows = [
             r for r in target_rows
             if r.get("game_id") and not r.get("dnp_reason")
@@ -83,7 +63,7 @@ def show_absence_impact(sb_client, selected_player_name):
             "id", game_ids)
         game_map = {g["id"]: g for g in games}
 
-        # Use one canonical target-player row per game (SportAPI first).
+        # Prefer SportAPI rows for the target player's points in each game.
         priority = {"sportapi": 0, "euroleague": 1, "sofascore": 2}
         target_by_game = {}
         for row in target_rows:
@@ -97,89 +77,66 @@ def show_absence_impact(sb_client, selected_player_name):
             st.info("Nema kompletnih poenterskih podataka za ovog igrača.")
             return
 
-        team_ids = list(dict.fromkeys(
-            row.get("team_id") for row in target_by_game.values() if row.get("team_id")
-        ))
-        if not team_ids:
-            st.info("Nedostaje podatak o timu izabranog igrača.")
-            return
-
-        # Build the selectable teammate list from all recorded appearances for
-        # the target player's teams, not only from the target's individual games.
-        roster_rows = _ep_absence_fetch(
-            sb_client, "player_boxscores",
-            "game_id,player_id,team_id,minutes,pts,dnp_reason,source",
-            "team_id", team_ids, limit=10000)
-        teammate_ids = {
-            row.get("player_id") for row in roster_rows
-            if row.get("player_id") and row.get("player_id") not in target_ids
-            and row.get("team_id") in team_ids
-        }
-        if not teammate_ids:
-            st.info("Nema podataka o saigračima u istoriji ekipe.")
-            return
-
-        # For target games, a positive-minute row means the teammate played.
-        # Missing row, zero minutes or explicit DNP all mean WITHOUT teammate.
         all_rows = _ep_absence_fetch(
             sb_client, "player_boxscores",
-            "game_id,player_id,team_id,minutes,dnp_reason,source",
+            "game_id,player_id,team_id,minutes,pts,dnp_reason,source",
             "game_id", list(target_by_game), limit=10000)
+
         team_by_game = {gid: row.get("team_id") for gid, row in target_by_game.items()}
         status_by_game_player = {}
+        teammate_ids = set()
         for row in all_rows:
             gid, pid = row.get("game_id"), row.get("player_id")
-            if not gid or not pid or pid not in teammate_ids:
+            if not gid or not pid or pid in target_ids:
                 continue
             if row.get("team_id") != team_by_game.get(gid):
                 continue
+            teammate_ids.add(pid)
             key = (gid, pid)
-            status_by_game_player[key] = status_by_game_player.get(key, False) or (
-                (_ep_absence_number(row.get("minutes")) or 0) > 0 and not row.get("dnp_reason")
-            )
+            status = status_by_game_player.setdefault(key, {"played": False, "listed": False})
+            status["listed"] = True
+            if (_ep_absence_number(row.get("minutes")) or 0) > 0 and not row.get("dnp_reason"):
+                status["played"] = True
 
-        name_rows = _ep_absence_fetch(
-            sb_client, "players", "id,full_name", "id", list(teammate_ids)
-        )
+        if not teammate_ids:
+            st.info("Nema podataka o saigračima u boxscore utakmica ovog igrača.")
+            return
+
+        name_rows = _ep_absence_fetch(sb_client, "players", "id,full_name", "id", list(teammate_ids))
         names = {p["id"]: p.get("full_name") or p["id"] for p in name_rows}
         options = sorted(teammate_ids, key=lambda pid: names.get(pid, pid).casefold())
         chosen_id = st.selectbox(
             "Izaberi saigrača", options,
             format_func=lambda pid: names.get(pid, pid),
-            key="ep_absence_teammate_all_history_v3"
+            key="ep_absence_teammate_all_history_v2"
         )
 
         with_values, without_values = [], []
-        with_minutes, without_minutes = [], []
+        unknown_count = 0
         for gid, target in target_by_game.items():
+            status = status_by_game_player.get((gid, chosen_id))
             points = _ep_absence_number(target.get("pts"))
-            target_minutes = _ep_absence_number(target.get("minutes"))
-            if status_by_game_player.get((gid, chosen_id), False):
-                if points is not None:
-                    with_values.append(points)
-                if target_minutes is not None:
-                    with_minutes.append(target_minutes)
+            if points is None:
+                continue
+            if status and status["played"]:
+                with_values.append(points)
             else:
-                # Missing teammate row, zero minutes, or DNP = teammate did not play.
-                if points is not None:
-                    without_values.append(points)
-                if target_minutes is not None:
-                    without_minutes.append(target_minutes)
+                # No appearance row or an explicit zero-minute/DNP row:
+                # the selected teammate did not take part in this game.
+                without_values.append(points)
 
         avg_with = sum(with_values) / len(with_values) if with_values else None
         avg_without = sum(without_values) / len(without_values) if without_values else None
-        avg_min_with = sum(with_minutes) / len(with_minutes) if with_minutes else None
-        avg_min_without = sum(without_minutes) / len(without_minutes) if without_minutes else None
         c1, c2 = st.columns(2)
         c1.metric(
             "SA SAIGRAČEM",
             f"{avg_with:.1f}" if avg_with is not None else "—",
-            f"{len(with_values)} utakmica · {avg_min_with:.1f} min/ut." if avg_min_with is not None else f"{len(with_values)} utakmica"
+            f"{len(with_values)} utakmica"
         )
         c2.metric(
             "BEZ SAIGRAČA",
             f"{avg_without:.1f}" if avg_without is not None else "—",
-            f"{len(without_values)} utakmica · {avg_min_without:.1f} min/ut." if avg_min_without is not None else f"{len(without_values)} utakmica"
+            f"{len(without_values)} utakmica"
         )
     except Exception as exc:
         st.warning(f"Analiza poena trenutno nije dostupna: {exc}")
