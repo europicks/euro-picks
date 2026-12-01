@@ -1252,12 +1252,30 @@ with tabs[0]:
     chart_recent = chart_df.tail(10).copy()
     chart_recent["date_label"] = chart_recent["date"].dt.strftime("%d.%m")
     metric_col = stat_map[chart_stat]
-    chart_recent["bar_color"] = chart_recent[metric_col].apply(lambda v: "#ff8a00" if v >= chart_recent[metric_col].mean() else "#777777")
-    fig = px.bar(chart_recent, x="date_label", y=metric_col,
-                 title=f"{chosen_player} – {chart_stat.upper()} • POSLEDNJIH 10 UTAKMICA",
-                 hover_data=["opponent", "team", "min"], color="bar_color",
-                 color_discrete_map={"#ff8a00":"#ff8a00", "#777777":"#777777"})
-    fig.update_traces(marker_line_width=0, text=chart_recent[metric_col], textposition="outside")
+    # Jedan Plotly trace cuva isto poravnanje datuma, stubica i oznaka.
+    # Ranije je color="bar_color" delio podatke u vise trace-ova, a zatim se
+    # celokupan niz oznaka dodeljivao svakom trace-u, pa su brojevi bili pogresni.
+    chart_values = pd.to_numeric(chart_recent[metric_col], errors="coerce").fillna(0)
+    chart_mean = float(chart_values.mean()) if len(chart_values) else 0.0
+    chart_colors = [
+        "#ff8a00" if value >= chart_mean else "#777777"
+        for value in chart_values.tolist()
+    ]
+    fig = px.bar(
+        chart_recent,
+        x="date_label",
+        y=metric_col,
+        title=f"{chosen_player} – {chart_stat.upper()} • POSLEDNJIH 10 UTAKMICA",
+        hover_data=["opponent", "team", "min"],
+    )
+    fig.update_traces(
+        marker_color=chart_colors,
+        marker_line_width=0,
+        text=chart_values.tolist(),
+        texttemplate="%{y:g}",
+        textposition="outside",
+        cliponaxis=False,
+    )
     threshold = float(chart_recent[metric_col].mean()) if len(chart_recent) else 0
     fig.add_hline(y=threshold, line_color="#f3f3f3", line_width=1.5,
                   annotation_text=f"Prosek {threshold:.1f}", annotation_position="top left")
