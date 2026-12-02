@@ -34,8 +34,8 @@ def _ep_absence_number(value):
 
 
 def show_absence_impact(sb_client, selected_player_name):
-    """Compare target stats when a selected teammate played vs did not appear."""
-    st.subheader("🧩 Analiza poena sa i bez saigrača")
+    """Compare points, rebounds and assists when a selected teammate played vs did not appear."""
+    st.subheader("🧩 Analiza učinka sa i bez saigrača")
     try:
         players = (sb_client.table("players").select("id,full_name")
                    .ilike("full_name", str(selected_player_name)).limit(30).execute().data or [])
@@ -46,7 +46,7 @@ def show_absence_impact(sb_client, selected_player_name):
 
         target_rows = _ep_absence_fetch(
             sb_client, "player_boxscores",
-            "game_id,player_id,team_id,minutes,pts,dnp_reason,source",
+            "game_id,player_id,team_id,minutes,pts,reb,ast,dnp_reason,source",
             "player_id", target_ids)
         # Target must have actually played; the teammate's DNP reason is irrelevant.
         target_rows = [
@@ -64,23 +64,23 @@ def show_absence_impact(sb_client, selected_player_name):
             "id", game_ids)
         game_map = {g["id"]: g for g in games}
 
-        # Prefer SportAPI rows for the target player's points in each game.
+        # Prefer SportAPI rows for the target player's boxscore in each game.
         priority = {"sportapi": 0, "euroleague": 1, "sofascore": 2}
         target_by_game = {}
         for row in target_rows:
             gid = row["game_id"]
-            if gid not in game_map or row.get("pts") is None:
+            if gid not in game_map:
                 continue
             old = target_by_game.get(gid)
             if old is None or priority.get(str(row.get("source") or "").lower(), 9) < priority.get(str(old.get("source") or "").lower(), 9):
                 target_by_game[gid] = row
         if not target_by_game:
-            st.info("Nema kompletnih poenterskih podataka za ovog igrača.")
+            st.info("Nema statističkih podataka za ovog igrača.")
             return
 
         all_rows = _ep_absence_fetch(
             sb_client, "player_boxscores",
-            "game_id,player_id,team_id,minutes,pts,dnp_reason,source",
+            "game_id,player_id,team_id,minutes,pts,reb,ast,dnp_reason,source",
             "game_id", list(target_by_game), limit=10000)
 
         team_by_game = {gid: row.get("team_id") for gid, row in target_by_game.items()}
@@ -112,35 +112,42 @@ def show_absence_impact(sb_client, selected_player_name):
             key="ep_absence_teammate_all_history_v2"
         )
 
+        stat_choice = st.selectbox(
+            "Statistika za poređenje",
+            ["Poeni", "Skokovi", "Asistencije"],
+            key="ep_absence_stat_history_v3"
+        )
+        stat_col = {"Poeni": "pts", "Skokovi": "reb", "Asistencije": "ast"}[stat_choice]
         with_values, without_values = [], []
-        unknown_count = 0
         for gid, target in target_by_game.items():
             status = status_by_game_player.get((gid, chosen_id))
-            points = _ep_absence_number(target.get("pts"))
-            if points is None:
+            value = _ep_absence_number(target.get(stat_col))
+            if value is None:
                 continue
             if status and status["played"]:
-                with_values.append(points)
+                with_values.append(value)
             else:
                 # No appearance row or an explicit zero-minute/DNP row:
                 # the selected teammate did not take part in this game.
-                without_values.append(points)
+                without_values.append(value)
 
         avg_with = sum(with_values) / len(with_values) if with_values else None
         avg_without = sum(without_values) / len(without_values) if without_values else None
         c1, c2 = st.columns(2)
         c1.metric(
-            "SA SAIGRAČEM",
+            f"SA SAIGRAČEM · {stat_choice.upper()}",
             f"{avg_with:.1f}" if avg_with is not None else "—",
             f"{len(with_values)} utakmica"
         )
         c2.metric(
-            "BEZ SAIGRAČA",
+            f"BEZ SAIGRAČA · {stat_choice.upper()}",
             f"{avg_without:.1f}" if avg_without is not None else "—",
             f"{len(without_values)} utakmica"
         )
+        if not with_values or not without_values:
+            st.info(f"Nema dovoljno podataka za obe grupe u kategoriji: {stat_choice.lower()}.")
     except Exception as exc:
-        st.warning(f"Analiza poena trenutno nije dostupna: {exc}")
+        st.warning(f"Analiza učinka trenutno nije dostupna: {exc}")
 
 
 st.set_page_config(page_title="EURO PICKS", page_icon="🏀", layout="wide")
