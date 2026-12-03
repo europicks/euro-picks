@@ -382,7 +382,7 @@ if premium_until:
     except Exception:
         premium_until_dt = None
 
-# Kada Premium (placeni paket ili probnih 24h) istekne, korisnik se odjavljuje samo jednom.
+# Kada Premium (placeni paket ili probnih 5 dana) istekne, korisnik se odjavljuje samo jednom.
 # Marker u profilu sprecava ponovnu odjavu pri sledecem logovanju, kako bi mogao da zatrazi novi paket.
 now_utc = datetime.now(timezone.utc)
 expiry_logout_at = profile.get("premium_expiry_logout_at")
@@ -423,7 +423,7 @@ with st.sidebar:
         clear_login_session()
         st.rerun()
 
-# Proverava istek tokom otvorene sesije (ukljucujuci pakete 30/90/365 dana i probnih 24h).
+# Proverava istek tokom otvorene sesije (ukljucujuci pakete 30/90/365 dana i probnih 5 dana).
 if (not is_admin and is_premium and premium_until_dt and hasattr(st, "fragment")):
     _ep_premium_until_watch = premium_until_dt
     _ep_user_id_watch = user_id
@@ -450,18 +450,18 @@ if not is_admin and not is_premium:
     st.write("Dobro došao/la u EURO PICKS. Analitika igrača, utakmica i protivnika dostupna je Premium članovima.")
 
     if not trial_status_available:
-        st.warning("Provera probnog perioda nije dostupna. Pokreni SQL podešavanje za 24h probni period u Supabase SQL Editoru.")
+        st.warning("Provera probnog perioda nije dostupna. Pokreni SQL podešavanje za 5-dnevni probni period u Supabase SQL Editoru.")
 
     if trial_status_available and not trial_used:
         st.markdown("### Isprobaj EURO PICKS Premium")
-        st.info("Dobijaš pun pristup svim Premium analizama i funkcijama tokom 24 sata. Probni period možeš iskoristiti samo jednom po potvrđenoj email adresi.")
-        if st.button("Isprobaj besplatno 24 sata", type="primary", use_container_width=True):
+        st.info("Dobijaš pun pristup svim Premium analizama i funkcijama tokom 5 dana. Probni period možeš iskoristiti samo jednom po potvrđenoj email adresi.")
+        if st.button("Isprobaj besplatno 5 dana", type="primary", use_container_width=True):
             try:
                 trial_result = sb.rpc("start_trial_24h").execute()
                 trial_data = trial_result.data or {}
                 if isinstance(trial_data, list) and trial_data:
                     trial_data = trial_data[0]
-                st.success("Probni Premium pristup je aktiviran na 24 sata.")
+                st.success("Probni Premium pristup je aktiviran na 5 dana.")
                 st.rerun()
             except Exception as trial_error:
                 error_text = str(trial_error)
