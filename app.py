@@ -1120,8 +1120,8 @@ def append_global_recent_boxscores(sb_client, player_name, existing_df, selected
             }
             additions.append(row)
             team_additions.extend([
-                {"date": dt, "team": team_names.get(home_id, ""), "opponent": team_names.get(away_id, ""), "pts": g.get("home_score")},
-                {"date": dt, "team": team_names.get(away_id, ""), "opponent": team_names.get(home_id, ""), "pts": g.get("away_score")},
+                {"season": 2026, "date": dt, "team": team_names.get(home_id, ""), "opponent": team_names.get(away_id, ""), "pts": g.get("home_score")},
+                {"season": 2026, "date": dt, "team": team_names.get(away_id, ""), "opponent": team_names.get(home_id, ""), "pts": g.get("away_score")},
             ])
         if not additions:
             return existing_df, []
@@ -1415,7 +1415,20 @@ with tabs[3]:
             shot_cols[2].metric("Udeo pokušaja za 3", f"{defense_sample['3pa_rate_allowed'].mean():.1f}%")
 
             st.markdown("#### Profil odbrane — merljivi pokazatelji")
-            league_base = team_data[team_data["season"] == int(defense_sample["season"].iloc[0])].copy()
+            # Dopunjeni redovi iz Supabase-a mogu nemati sezonu u starijoj verziji
+            # worker-a. Ne pretvaraj NaN u int — odredi sezonu bezbedno.
+            sample_seasons = pd.to_numeric(defense_sample.get("season"), errors="coerce").dropna()
+            if not sample_seasons.empty:
+                comparison_season = int(sample_seasons.iloc[0])
+            else:
+                latest_season = pd.to_numeric(pd.Series([latest.get("season")]), errors="coerce").dropna()
+                all_seasons = pd.to_numeric(team_data.get("season"), errors="coerce").dropna()
+                comparison_season = int(latest_season.iloc[0]) if not latest_season.empty else (int(all_seasons.mode().iloc[0]) if not all_seasons.empty else None)
+
+            if comparison_season is not None:
+                league_base = team_data[pd.to_numeric(team_data["season"], errors="coerce") == comparison_season].copy()
+            else:
+                league_base = team_data.copy()
             league_base = league_base.merge(
                 league_base[["game_id", "team"] + allowed_cols].rename(columns={"team":"scoring_team"}),
                 left_on=["game_id", "opponent"], right_on=["game_id", "scoring_team"],
