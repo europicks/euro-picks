@@ -1063,6 +1063,82 @@ with st.expander("📸 Igrači i fotografije", expanded=False):
     st.markdown('<div class="ep-player-directory">' + ''.join(directory_rows) + '</div>', unsafe_allow_html=True)
 
 player_df = team_df[team_df["player"] == chosen_player].copy()
+
+# Dopuna najnovijih nastupa iz Supabase baze koju puni GitHub refresh worker.
+# Glavni CSV arhiv i globalna baza su ranije bili odvojeni, pa profil nije video
+# utakmice koje su već bile upisane u player_boxscores.
+def append_global_recent_boxscores(sb_client, player_name, existing_df, selected_season_label):
+    try:
+        matched = (sb_client.table("players").select("id,full_name")
+                   .ilike("full_name", str(player_name)).limit(20).execute().data or [])
+        ids = [r.get("id") for r in matched if r.get("id")]
+        if not ids:
+            return existing_df, []
+        box = (sb_client.table("player_boxscores")
+               .select("game_id,player_id,team_id,minutes,pts,reb,ast,threes_made,stl,blk,tov,pir,fgm,fga,tpm,tpa,ftm,fta,oreb,dreb,position,source")
+               .in_("player_id", ids).limit(1000).execute().data or [])
+        if not box:
+            return existing_df, []
+        game_ids = list(dict.fromkeys(r.get("game_id") for r in box if r.get("game_id")))
+        games = (sb_client.table("games").select("id,start_time,home_team_id,away_team_id,home_score,away_score")
+                 .in_("id", game_ids).limit(1000).execute().data or [])
+        game_map = {g["id"]: g for g in games if g.get("id")}
+        team_ids = list(dict.fromkeys(t for g in games for t in (g.get("home_team_id"), g.get("away_team_id")) if t))
+        teams = (sb_client.table("teams").select("id,name").in_("id", team_ids).limit(500).execute().data or []) if team_ids else []
+        team_names = {t["id"]: t.get("name") or t["id"] for t in teams}
+        name_by_id = {r["id"]: r.get("full_name") or player_name for r in matched}
+        additions = []
+        team_additions = []
+        for b in box:
+            g = game_map.get(b.get("game_id"))
+            if not g or not g.get("start_time"):
+                continue
+            dt = pd.to_datetime(g["start_time"], errors="coerce", utc=True)
+            if pd.isna(dt):
+                continue
+            dt = dt.tz_convert("Europe/Belgrade").tz_localize(None)
+            own_id = b.get("team_id")
+            home_id, away_id = g.get("home_team_id"), g.get("away_team_id")
+            if own_id not in (home_id, away_id):
+                continue
+            is_home = own_id == home_id
+            team_name = team_names.get(own_id, "")
+            opponent_name = team_names.get(away_id if is_home else home_id, "")
+            row = {
+                "season": 2026, "season_label": selected_season_label,
+                "date": dt, "team": team_name, "opponent": opponent_name,
+                "venue": "home" if is_home else "away", "player_id": b.get("player_id"),
+                "player": name_by_id.get(b.get("player_id"), player_name),
+                "sec": (pd.to_numeric(b.get("minutes"), errors="coerce") or 0) * 60,
+                "pts": b.get("pts"), "fg2m": max(0, (pd.to_numeric(b.get("fgm"), errors="coerce") or 0) - (pd.to_numeric(b.get("tpm"), errors="coerce") or 0)),
+                "fg2a": max(0, (pd.to_numeric(b.get("fga"), errors="coerce") or 0) - (pd.to_numeric(b.get("tpa"), errors="coerce") or 0)),
+                "fg3m": b.get("threes_made", b.get("tpm")), "fg3a": b.get("tpa"),
+                "ftm": b.get("ftm"), "fta": b.get("fta"), "oreb": b.get("oreb"),
+                "dreb": b.get("dreb"), "ast": b.get("ast"), "stl": b.get("stl"),
+                "tov": b.get("tov"), "blk": b.get("blk"), "pir": b.get("pir"),
+                "position": b.get("position"),
+            }
+            additions.append(row)
+            team_additions.extend([
+                {"date": dt, "team": team_names.get(home_id, ""), "opponent": team_names.get(away_id, ""), "pts": g.get("home_score")},
+                {"date": dt, "team": team_names.get(away_id, ""), "opponent": team_names.get(home_id, ""), "pts": g.get("away_score")},
+            ])
+        if not additions:
+            return existing_df, []
+        extra = pd.DataFrame(additions)
+        # Izbegni dupliranje utakmica koje već postoje u 675hoops arhivi.
+        known = set(pd.to_datetime(existing_df.get("date"), errors="coerce").dt.strftime("%Y-%m-%d").dropna()) if not existing_df.empty else set()
+        extra = extra[~extra["date"].dt.strftime("%Y-%m-%d").isin(known)]
+        if extra.empty:
+            return existing_df, []
+        return pd.concat([existing_df, extra], ignore_index=True, sort=False), team_additions
+    except Exception as exc:
+        st.warning(f"Dopuna najnovijih nastupa iz globalne baze nije uspela: {exc}")
+        return existing_df, []
+
+player_df, db_team_rows = append_global_recent_boxscores(sb, chosen_player, player_df, chosen_season)
+if db_team_rows:
+    team_data = pd.concat([team_data, pd.DataFrame(db_team_rows)], ignore_index=True, sort=False)
 if venue_filter != "Sve":
     player_df = player_df[player_df["venue"].str.lower() == venue_filter]
 player_df = player_df.sort_values("date", ascending=False)
