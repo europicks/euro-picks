@@ -1,11 +1,10 @@
-name: EURO PICKS EuroLeague refresh
+name: EURO PICKS EuroLeague data refresh
 
 on:
-  # GitHub Actions cron uses UTC. Run at both possible UTC hours for
-  # midnight in Europe/Belgrade (CET/CEST); worker skips the non-midnight run.
+  # Refresh before/after games and keep upcoming fixtures current.
+  # GitHub Actions uses UTC; run four times daily.
   schedule:
-    - cron: "0 22 * * *"
-    - cron: "0 23 * * *"
+    - cron: "17 1,7,13,19 * * *"
   workflow_dispatch:
 
 permissions:
@@ -18,17 +17,18 @@ concurrency:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
       - name: Install dependencies
-        run: pip install requests supabase
-      - name: Refresh EuroLeague results and player box scores
+        run: pip install requests supabase pandas
+      - name: Refresh EuroLeague fixtures, results, player boxscores and availability
         env:
           SPORTAPI_KEY: ${{ secrets.SPORTAPI_KEY }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          ALLOW_SCHEDULED_REFRESH: "1"
         run: python refresh_worker.py
