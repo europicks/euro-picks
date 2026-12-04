@@ -117,7 +117,6 @@ def show_absence_impact(sb_client, selected_player_name):
         c1, c2 = st.columns(2)
         c1.metric(f"SA SAIGRAČEM · {stat_choice.upper()}", f"{avg_with:.1f}" if avg_with is not None else "—", f"{len(with_values)} utakmica")
         c2.metric(f"BEZ SAIGRAČA · {stat_choice.upper()}", f"{avg_without:.1f}" if avg_without is not None else "—", f"{len(without_values)} utakmica")
-        st.caption(f"Prikazana statistika: {stat_choice}. Bez zapisa / bez minuta: {unknown_count} utakmica — nije uključeno ni u jednu grupu.")
         if not with_values or not without_values:
             st.info("Nema dovoljno utakmica u jednoj ili obe grupe. Saigrač sa postojećim boxscore zapisom i bez minuta računa se kao odsutan, bez obzira na razlog.")
     except Exception as exc:
