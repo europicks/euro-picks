@@ -28,7 +28,7 @@ if not all([API_KEY, SB_URL, SB_SERVICE]):
 API = "https://sportapi.ai/api/basketball"
 HEADERS = {"X-Api-Key": API_KEY}
 SOURCE = "sportapi"
-INGESTION_VERSION = "v3_shooting_dnp_backfill"
+INGESTION_VERSION = "v4_complete_stat_aliases"
 sb = create_client(SB_URL, SB_SERVICE)
 
 
@@ -121,10 +121,14 @@ def as_number(value):
 
 
 def first_stat(row, *keys):
-    """Read the first present provider alias; preserve explicit zero values."""
-    for key in keys:
-        if isinstance(row, dict) and row.get(key) is not None:
-            return as_number(row.get(key))
+    """Read SportAPI top-level or nested stat aliases; preserve explicit zero values."""
+    if not isinstance(row, dict):
+        return None
+    containers = [row, row.get("statistics") or {}, row.get("stats") or {}]
+    for container in containers:
+        for key in keys:
+            if container.get(key) is not None:
+                return as_number(container.get(key))
     return None
 
 
@@ -706,21 +710,21 @@ def main():
                     "team_id": f"sportapi:team:{team_id}" if team_id is not None else None,
                     "minutes": first_stat(line, "minutes", "min", "minutes_played"),
                     "pts": first_stat(line, "pts", "points"),
-                    "reb": first_stat(line, "reb", "rebounds", "total_rebounds"),
+                    "reb": first_stat(line, "reb", "rebounds", "total_rebounds", "totalRebounds"),
                     "ast": first_stat(line, "ast", "assists"),
-                    "threes_made": first_stat(line, "tpm", "three_pointers_made", "threePointersMade"),
+                    "threes_made": first_stat(line, "tpm", "three_pointers_made", "threePointersMade", "threePointsMade"),
                     "stl": first_stat(line, "stl", "steals"),
                     "blk": first_stat(line, "blk", "blocks"),
                     "tov": first_stat(line, "tov", "turnovers"),
                     "pir": first_stat(line, "pir", "efficiency"),
-                    "fgm": first_stat(line, "fgm", "field_goals_made"),
-                    "fga": first_stat(line, "fga", "field_goals_attempted"),
-                    "tpm": first_stat(line, "tpm", "three_pointers_made", "threePointersMade"),
-                    "tpa": first_stat(line, "tpa", "three_pointers_attempted", "threePointersAttempted"),
-                    "ftm": first_stat(line, "ftm", "free_throws_made"),
-                    "fta": first_stat(line, "fta", "free_throws_attempted"),
-                    "oreb": first_stat(line, "oreb", "offensive_rebounds"),
-                    "dreb": first_stat(line, "dreb", "defensive_rebounds"),
+                    "fgm": first_stat(line, "fgm", "field_goals_made", "fieldGoalsMade"),
+                    "fga": first_stat(line, "fga", "field_goals_attempted", "fieldGoalsAttempted"),
+                    "tpm": first_stat(line, "tpm", "three_pointers_made", "threePointersMade", "threePointsMade"),
+                    "tpa": first_stat(line, "tpa", "three_pointers_attempted", "threePointersAttempted", "threePointsAttempted"),
+                    "ftm": first_stat(line, "ftm", "free_throws_made", "freeThrowsMade"),
+                    "fta": first_stat(line, "fta", "free_throws_attempted", "freeThrowsAttempted"),
+                    "oreb": first_stat(line, "oreb", "offensive_rebounds", "offensiveRebounds"),
+                    "dreb": first_stat(line, "dreb", "defensive_rebounds", "defensiveRebounds"),
                     "pf": first_stat(line, "pf", "personal_fouls"),
                     "plus_minus": first_stat(line, "plus_minus", "plusMinus"),
                     "starter": line.get("starter"),
