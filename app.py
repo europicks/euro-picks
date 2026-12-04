@@ -34,7 +34,7 @@ def _ep_absence_number(value):
 
 
 def show_absence_impact(sb_client, selected_player_name):
-    """Compare selected player's stat with/without a teammate using the user's classification rule."""
+    """Compare the selected player's chosen stat when a teammate played vs was explicitly listed as DNP."""
     st.subheader("🧩 Analiza učinka sa i bez saigrača")
     try:
         players = (sb_client.table("players").select("id,full_name")
@@ -44,8 +44,7 @@ def show_absence_impact(sb_client, selected_player_name):
             st.info("Nema povezanog igrača u bazi.")
             return
 
-        # DNP reason is not required; classification is based on recorded minutes.
-        columns = "game_id,player_id,team_id,minutes,pts,reb,ast,source"
+        columns = "game_id,player_id,team_id,minutes,pts,reb,ast,dnp_reason,source"
         target_rows = _ep_absence_fetch(sb_client, "player_boxscores", columns, "player_id", target_ids)
         target_rows = [r for r in target_rows if r.get("game_id") and (_ep_absence_number(r.get("minutes")) or 0) > 0]
         if not target_rows:
@@ -72,14 +71,16 @@ def show_absence_impact(sb_client, selected_player_name):
 
         all_rows = _ep_absence_fetch(sb_client, "player_boxscores", columns, "game_id", list(target_by_game), limit=10000)
         team_by_game = {gid: row.get("team_id") for gid, row in target_by_game.items()}
-        # Keep every provider row per teammate/game. Any positive minutes confirm
-        # participation. Missing/zero minutes or no row at all mean "without teammate".
+        # Resolve duplicate provider rows using the same source priority as the target.
         teammate_rows = {}
         for row in all_rows:
             gid, pid = row.get("game_id"), row.get("player_id")
             if not gid or not pid or pid in target_ids or row.get("team_id") != team_by_game.get(gid):
                 continue
-            teammate_rows.setdefault((gid, pid), []).append(row)
+            key = (gid, pid)
+            old = teammate_rows.get(key)
+            if old is None or priority.get(str(row.get("source") or "").lower(), 9) < priority.get(str(old.get("source") or "").lower(), 9):
+                teammate_rows[key] = row
 
         teammate_ids = {pid for _, pid in teammate_rows}
         if not teammate_ids:
@@ -98,27 +99,28 @@ def show_absence_impact(sb_client, selected_player_name):
             value = _ep_absence_number(target.get(stat_col))
             if value is None:
                 continue
-            teammate_records = teammate_rows.get((gid, chosen_id))
-            if not teammate_records:
-                # User rule: no boxscore row for the teammate also means
-                # the teammate did not play in that game.
-                without_values.append(value)
+            teammate = teammate_rows.get((gid, chosen_id))
+            if teammate is None:
+                # Missing row is unknown, NOT proof that the player was absent.
+                unknown_count += 1
                 continue
-            parsed_minutes = [_ep_absence_number(r.get("minutes")) for r in teammate_records]
-            if any(m is not None and m > 0 for m in parsed_minutes):
+            minutes = _ep_absence_number(teammate.get("minutes")) or 0
+            dnp_reason = str(teammate.get("dnp_reason") or "").strip()
+            if minutes > 0 and not dnp_reason:
                 with_values.append(value)
-            else:
-                # Existing teammate row but minutes are missing/zero:
-                # count as "without teammate", regardless of DNP reason.
+            elif minutes <= 0 and dnp_reason:
                 without_values.append(value)
+            else:
+                unknown_count += 1
 
         avg_with = sum(with_values) / len(with_values) if with_values else None
         avg_without = sum(without_values) / len(without_values) if without_values else None
         c1, c2 = st.columns(2)
         c1.metric(f"SA SAIGRAČEM · {stat_choice.upper()}", f"{avg_with:.1f}" if avg_with is not None else "—", f"{len(with_values)} utakmica")
         c2.metric(f"BEZ SAIGRAČA · {stat_choice.upper()}", f"{avg_without:.1f}" if avg_without is not None else "—", f"{len(without_values)} utakmica")
+        st.caption(f"Prikazana statistika: {stat_choice}. Nepoznato/nepotpuno evidentirano: {unknown_count} utakmica — nije računato kao odsustvo.")
         if not with_values or not without_values:
-            st.info("Nema dovoljno utakmica u jednoj ili obe grupe. Saigrač sa postojećim boxscore zapisom i bez minuta računa se kao odsutan, bez obzira na razlog.")
+            st.info("Nema dovoljno eksplicitno evidentiranih utakmica za obe grupe. Nedostajući boxscore redovi se ne računaju kao odsustvo.")
     except Exception as exc:
         st.warning(f"Analiza učinka trenutno nije dostupna: {exc}")
 
@@ -157,6 +159,12 @@ def get_supabase():
 
 
 supabase = get_supabase()
+ADMIN_EMAILS = {
+    "lukap609@gmail.com",
+    "goatmagazin@gmail.com",
+    "anjanikolicfakultet@gmail.com",
+}
+# Primarna adresa za administratorska obaveštenja.
 ADMIN_EMAIL = "anjanikolicfakultet@gmail.com"
 
 # Trajna prijava: refresh token se cuva u browser cookie-ju, a access token
@@ -317,7 +325,7 @@ if profile.get("is_blocked"):
         st.rerun()
     st.stop()
 
-is_admin = profile.get("role") == "admin" and user_email == ADMIN_EMAIL
+is_admin = profile.get("role") == "admin" and user_email in ADMIN_EMAILS
 premium_until = profile.get("premium_until")
 try:
     is_premium = bool(premium_until and datetime.fromisoformat(premium_until.replace("Z", "+00:00")) > datetime.now(timezone.utc))
@@ -355,7 +363,7 @@ if premium_until:
     except Exception:
         premium_until_dt = None
 
-# Kada Premium (placeni paket ili probnih 24h) istekne, korisnik se odjavljuje samo jednom.
+# Kada Premium (placeni paket ili probnih 5 dana) istekne, korisnik se odjavljuje samo jednom.
 # Marker u profilu sprecava ponovnu odjavu pri sledecem logovanju, kako bi mogao da zatrazi novi paket.
 now_utc = datetime.now(timezone.utc)
 expiry_logout_at = profile.get("premium_expiry_logout_at")
@@ -396,7 +404,7 @@ with st.sidebar:
         clear_login_session()
         st.rerun()
 
-# Proverava istek tokom otvorene sesije (ukljucujuci pakete 30/90/365 dana i probnih 24h).
+# Proverava istek tokom otvorene sesije (ukljucujuci pakete 30/90/365 dana i probnih 5 dana).
 if (not is_admin and is_premium and premium_until_dt and hasattr(st, "fragment")):
     _ep_premium_until_watch = premium_until_dt
     _ep_user_id_watch = user_id
@@ -423,18 +431,18 @@ if not is_admin and not is_premium:
     st.write("Dobro došao/la u EURO PICKS. Analitika igrača, utakmica i protivnika dostupna je Premium članovima.")
 
     if not trial_status_available:
-        st.warning("Provera probnog perioda nije dostupna. Pokreni SQL podešavanje za 24h probni period u Supabase SQL Editoru.")
+        st.warning("Provera probnog perioda trenutno nije dostupna. Pokušaj ponovo kasnije ili kontaktiraj administraciju.")
 
     if trial_status_available and not trial_used:
         st.markdown("### Isprobaj EURO PICKS Premium")
-        st.info("Dobijaš pun pristup svim Premium analizama i funkcijama tokom 24 sata. Probni period možeš iskoristiti samo jednom po potvrđenoj email adresi.")
-        if st.button("Isprobaj besplatno 24 sata", type="primary", use_container_width=True):
+        st.info("Dobijaš pun pristup svim Premium analizama i funkcijama tokom 5 dana. Probni period možeš iskoristiti samo jednom po potvrđenoj email adresi.")
+        if st.button("Isprobaj besplatno 5 dana", type="primary", use_container_width=True):
             try:
                 trial_result = sb.rpc("start_trial_24h").execute()
                 trial_data = trial_result.data or {}
                 if isinstance(trial_data, list) and trial_data:
                     trial_data = trial_data[0]
-                st.success("Probni Premium pristup je aktiviran na 24 sata.")
+                st.success("Probni Premium pristup je aktiviran na 5 dana.")
                 st.rerun()
             except Exception as trial_error:
                 error_text = str(trial_error)
@@ -1144,59 +1152,34 @@ def append_global_recent_boxscores(sb_client, player_name, existing_df, selected
                 "blk": num(first_non_null(own_rows, "blk", "blocks")),
                 "pir": num(first_non_null(own_rows, "pir", "efficiency")),
             }
-            # The UI consumes these derived columns (not only raw boxscore fields).
-            # Previously DB additions contained `sec`/`fg3m` but omitted `min`/`reb`/`3pm`,
-            # so the table and game-detail cards rendered dashes even when values existed.
             row = {
                 "season": dt.year if dt.month >= 7 else dt.year - 1,
                 "season_label": selected_season_label, "date": dt,
                 "team": team_name, "opponent": opponent_name,
                 "venue": "home" if is_home else "away",
-                "player_id": own_rows[0].get("player_id"),
+                "player_id": own_id and own_rows[0].get("player_id"),
                 "player": name_by_id.get(own_rows[0].get("player_id"), player_name),
                 "sec": merged["minutes"] * 60 if merged["minutes"] is not None else None,
-                "min": merged["minutes"],
                 "pts": merged["pts"],
-                "reb": merged["reb"] if merged["reb"] is not None else (merged["oreb"] + merged["dreb"] if merged["oreb"] is not None and merged["dreb"] is not None else None),
                 "fg2m": max(0, merged["fgm"] - merged["tpm"]) if merged["fgm"] is not None and merged["tpm"] is not None else None,
                 "fg2a": max(0, merged["fga"] - merged["tpa"]) if merged["fga"] is not None and merged["tpa"] is not None else None,
                 "fg3m": merged["tpm"], "fg3a": merged["tpa"],
-                "3pm": merged["tpm"], "3pa": merged["tpa"],
-                "fgm": merged["fgm"], "fga": merged["fga"],
                 "ftm": merged["ftm"], "fta": merged["fta"],
                 "oreb": merged["oreb"], "dreb": merged["dreb"],
                 "ast": merged["ast"], "stl": merged["stl"],
                 "tov": merged["tov"], "blk": merged["blk"], "pir": merged["pir"],
             }
 
-            # Match the selected player's archive line by date first. Team labels
-            # differ across providers (e.g. KBA vs Saski Baskonia), so exact team
-            # string matching created duplicate partial rows for the same game.
-            same_day = (pd.to_datetime(existing_df["date"], errors="coerce").dt.strftime("%Y-%m-%d") == dt.strftime("%Y-%m-%d")) if not existing_df.empty and "date" in existing_df else pd.Series(dtype=bool)
-            match_mask = same_day.copy() if len(same_day) else pd.Series(dtype=bool)
-            if len(match_mask) and match_mask.sum() > 1:
-                # If there are multiple games on one date, use the best team/opponent
-                # name overlap; never merge into an arbitrary different fixture.
-                def name_tokens(value):
-                    return {t for t in re.findall(r"[a-z0-9]+", unicodedata.normalize("NFKD", str(value or "")).encode("ascii", "ignore").decode().lower()) if len(t) >= 3}
-                wanted = name_tokens(team_name) | name_tokens(opponent_name)
-                scores = []
-                for ix in existing_df.index[match_mask]:
-                    actual = name_tokens(existing_df.at[ix, "team"] if "team" in existing_df else "") | name_tokens(existing_df.at[ix, "opponent"] if "opponent" in existing_df else "")
-                    scores.append((len(wanted & actual), ix))
-                best_score = max((x[0] for x in scores), default=0)
-                best = [ix for score, ix in scores if score == best_score and score > 0]
-                match_mask = pd.Series(False, index=existing_df.index)
-                if len(best) == 1:
-                    match_mask.loc[best[0]] = True
-                elif not best:
-                    match_mask[:] = False
+            # If the archive already has this match, only fill genuinely empty
+            # archive cells. Never replace an official non-null CSV statistic.
+            same_day = pd.to_datetime(existing_df.get("date"), errors="coerce").dt.strftime("%Y-%m-%d") == dt.strftime("%Y-%m-%d") if not existing_df.empty and "date" in existing_df else pd.Series(dtype=bool)
+            same_team = existing_df.get("team", pd.Series(index=existing_df.index, dtype=object)).astype(str).str.casefold() == str(team_name).casefold() if not existing_df.empty else pd.Series(dtype=bool)
+            match_mask = same_day & same_team if len(same_day) else pd.Series(dtype=bool)
             if len(match_mask) and match_mask.any():
                 idx = existing_df.index[match_mask][0]
                 fill_map = {
-                    "sec": row["sec"], "min": row["min"], "pts": row["pts"], "reb": row["reb"],
-                    "oreb": row["oreb"], "dreb": row["dreb"], "ast": row["ast"], "stl": row["stl"], "tov": row["tov"], "blk": row["blk"],
-                    "fgm": row["fgm"], "fga": row["fga"], "3pm": row["3pm"], "3pa": row["3pa"],
+                    "sec": row["sec"], "pts": row["pts"], "oreb": row["oreb"], "dreb": row["dreb"],
+                    "ast": row["ast"], "stl": row["stl"], "tov": row["tov"], "blk": row["blk"],
                     "pir": row["pir"], "fg3m": row["fg3m"], "fg3a": row["fg3a"],
                     "ftm": row["ftm"], "fta": row["fta"], "fg2m": row["fg2m"], "fg2a": row["fg2a"],
                 }
