@@ -497,17 +497,17 @@ def run_basketnews_availability_archive():
     )
 
 def main():
-    # GitHub Actions cron is UTC and does not support Europe/Belgrade DST.
-    # The workflow schedules 22:00 and 23:00 UTC; only the run that lands
-    # at 00:xx in Belgrade is allowed to perform the refresh. Manual runs pass.
+    # GitHub Actions scheduled jobs run in UTC and may start later than the
+    # requested cron time. Do not gate ingestion on the local clock hour: a
+    # delayed run (for example 02:02 in Belgrade) must still refresh results.
+    # Repeated scheduled runs are safe because game/player rows are upserted,
+    # and already_has_current_boxscore() skips games only after complete rows
+    # for both teams exist for this ingestion version.
     event_name = os.environ.get("GITHUB_EVENT_NAME", "")
     local_now = datetime.now(ZoneInfo("Europe/Belgrade"))
-    if event_name == "schedule" and local_now.hour != 0:
-        logging.info(
-            "Skipping duplicate DST schedule run; Belgrade local time is %s",
-            local_now.isoformat(),
-        )
-        return
+    if event_name == "schedule":
+        logging.info("Scheduled EuroLeague refresh accepted; Belgrade local time is %s",
+                     local_now.isoformat())
 
     leagues = get("/leagues").get("data", []) or []
     euro_leagues = [league for league in leagues if is_euroleague(league)]
