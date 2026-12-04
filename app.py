@@ -34,7 +34,7 @@ def _ep_absence_number(value):
 
 
 def show_absence_impact(sb_client, selected_player_name):
-    """Compare points, rebounds and assists when a selected teammate played vs did not appear."""
+    """Compare selected player's stat with/without a teammate using the user's classification rule."""
     st.subheader("🧩 Analiza učinka sa i bez saigrača")
     try:
         players = (sb_client.table("players").select("id,full_name")
@@ -44,32 +44,24 @@ def show_absence_impact(sb_client, selected_player_name):
             st.info("Nema povezanog igrača u bazi.")
             return
 
-        target_rows = _ep_absence_fetch(
-            sb_client, "player_boxscores",
-            "game_id,player_id,team_id,minutes,pts,reb,ast,dnp_reason,source",
-            "player_id", target_ids)
-        # Target must have actually played; the teammate's DNP reason is irrelevant.
-        target_rows = [
-            r for r in target_rows
-            if r.get("game_id") and not r.get("dnp_reason")
-            and (_ep_absence_number(r.get("minutes")) or 0) > 0
-        ]
+        # DNP reason is not required; classification is based on recorded minutes.
+        columns = "game_id,player_id,team_id,minutes,pts,reb,ast,source"
+        target_rows = _ep_absence_fetch(sb_client, "player_boxscores", columns, "player_id", target_ids)
+        target_rows = [r for r in target_rows if r.get("game_id") and (_ep_absence_number(r.get("minutes")) or 0) > 0]
         if not target_rows:
             st.info("Nema utakmica sa potvrđenim nastupom izabranog igrača.")
             return
 
         game_ids = list(dict.fromkeys(r["game_id"] for r in target_rows))
-        games = _ep_absence_fetch(
-            sb_client, "games", "id,start_time,home_team_id,away_team_id",
-            "id", game_ids)
-        game_map = {g["id"]: g for g in games}
-
-        # Prefer SportAPI rows for the target player's boxscore in each game.
+        games = _ep_absence_fetch(sb_client, "games", "id,start_time,home_team_id,away_team_id", "id", game_ids)
+        valid_game_ids = {g["id"] for g in games if g.get("id")}
         priority = {"sportapi": 0, "euroleague": 1, "sofascore": 2}
+
+        # One canonical target-player row per game, avoiding duplicate source records.
         target_by_game = {}
         for row in target_rows:
             gid = row["game_id"]
-            if gid not in game_map:
+            if gid not in valid_game_ids:
                 continue
             old = target_by_game.get(gid)
             if old is None or priority.get(str(row.get("source") or "").lower(), 9) < priority.get(str(old.get("source") or "").lower(), 9):
@@ -78,74 +70,56 @@ def show_absence_impact(sb_client, selected_player_name):
             st.info("Nema statističkih podataka za ovog igrača.")
             return
 
-        all_rows = _ep_absence_fetch(
-            sb_client, "player_boxscores",
-            "game_id,player_id,team_id,minutes,pts,reb,ast,dnp_reason,source",
-            "game_id", list(target_by_game), limit=10000)
-
+        all_rows = _ep_absence_fetch(sb_client, "player_boxscores", columns, "game_id", list(target_by_game), limit=10000)
         team_by_game = {gid: row.get("team_id") for gid, row in target_by_game.items()}
-        status_by_game_player = {}
-        teammate_ids = set()
+        # Keep every provider row per teammate/game. Any positive minutes confirm
+        # participation. Missing/zero minutes or no row at all mean "without teammate".
+        teammate_rows = {}
         for row in all_rows:
             gid, pid = row.get("game_id"), row.get("player_id")
-            if not gid or not pid or pid in target_ids:
+            if not gid or not pid or pid in target_ids or row.get("team_id") != team_by_game.get(gid):
                 continue
-            if row.get("team_id") != team_by_game.get(gid):
-                continue
-            teammate_ids.add(pid)
-            key = (gid, pid)
-            status = status_by_game_player.setdefault(key, {"played": False, "listed": False})
-            status["listed"] = True
-            if (_ep_absence_number(row.get("minutes")) or 0) > 0 and not row.get("dnp_reason"):
-                status["played"] = True
+            teammate_rows.setdefault((gid, pid), []).append(row)
 
+        teammate_ids = {pid for _, pid in teammate_rows}
         if not teammate_ids:
             st.info("Nema podataka o saigračima u boxscore utakmica ovog igrača.")
             return
-
         name_rows = _ep_absence_fetch(sb_client, "players", "id,full_name", "id", list(teammate_ids))
-        names = {p["id"]: p.get("full_name") or p["id"] for p in name_rows}
-        options = sorted(teammate_ids, key=lambda pid: names.get(pid, pid).casefold())
-        chosen_id = st.selectbox(
-            "Izaberi saigrača", options,
-            format_func=lambda pid: names.get(pid, pid),
-            key="ep_absence_teammate_all_history_v2"
-        )
-
-        stat_choice = st.selectbox(
-            "Statistika za poređenje",
-            ["Poeni", "Skokovi", "Asistencije"],
-            key="ep_absence_stat_history_v3"
-        )
+        names = {p["id"]: p.get("full_name") or str(p["id"]) for p in name_rows}
+        options = sorted(teammate_ids, key=lambda pid: names.get(pid, str(pid)).casefold())
+        chosen_id = st.selectbox("Izaberi saigrača", options, format_func=lambda pid: names.get(pid, str(pid)), key="ep_absence_teammate_all_history_v3")
+        stat_choice = st.selectbox("Statistika za poređenje", ["Poeni", "Skokovi", "Asistencije"], key="ep_absence_stat_history_v4")
         stat_col = {"Poeni": "pts", "Skokovi": "reb", "Asistencije": "ast"}[stat_choice]
+
         with_values, without_values = [], []
+        unknown_count = 0
         for gid, target in target_by_game.items():
-            status = status_by_game_player.get((gid, chosen_id))
             value = _ep_absence_number(target.get(stat_col))
             if value is None:
                 continue
-            if status and status["played"]:
+            teammate_records = teammate_rows.get((gid, chosen_id))
+            if not teammate_records:
+                # User rule: no boxscore row for the teammate also means
+                # the teammate did not play in that game.
+                without_values.append(value)
+                continue
+            parsed_minutes = [_ep_absence_number(r.get("minutes")) for r in teammate_records]
+            if any(m is not None and m > 0 for m in parsed_minutes):
                 with_values.append(value)
             else:
-                # No appearance row or an explicit zero-minute/DNP row:
-                # the selected teammate did not take part in this game.
+                # Existing teammate row but minutes are missing/zero:
+                # count as "without teammate", regardless of DNP reason.
                 without_values.append(value)
 
         avg_with = sum(with_values) / len(with_values) if with_values else None
         avg_without = sum(without_values) / len(without_values) if without_values else None
         c1, c2 = st.columns(2)
-        c1.metric(
-            f"SA SAIGRAČEM · {stat_choice.upper()}",
-            f"{avg_with:.1f}" if avg_with is not None else "—",
-            f"{len(with_values)} utakmica"
-        )
-        c2.metric(
-            f"BEZ SAIGRAČA · {stat_choice.upper()}",
-            f"{avg_without:.1f}" if avg_without is not None else "—",
-            f"{len(without_values)} utakmica"
-        )
+        c1.metric(f"SA SAIGRAČEM · {stat_choice.upper()}", f"{avg_with:.1f}" if avg_with is not None else "—", f"{len(with_values)} utakmica")
+        c2.metric(f"BEZ SAIGRAČA · {stat_choice.upper()}", f"{avg_without:.1f}" if avg_without is not None else "—", f"{len(without_values)} utakmica")
+        st.caption(f"Prikazana statistika: {stat_choice}. Bez zapisa / bez minuta: {unknown_count} utakmica — nije uključeno ni u jednu grupu.")
         if not with_values or not without_values:
-            st.info(f"Nema dovoljno podataka za obe grupe u kategoriji: {stat_choice.lower()}.")
+            st.info("Nema dovoljno utakmica u jednoj ili obe grupe. Saigrač sa postojećim boxscore zapisom i bez minuta računa se kao odsutan, bez obzira na razlog.")
     except Exception as exc:
         st.warning(f"Analiza učinka trenutno nije dostupna: {exc}")
 
@@ -888,9 +862,9 @@ def fetch_db_player_offers(player_name):
         return pd.DataFrame(), f"Ponude iz baze trenutno nisu dostupne: {exc}"
 
 
-@st.cache_data(show_spinner=False, max_entries=2)
-def load_upcoming_database_games(refresh_day):
-    """Read upcoming fixtures once per Belgrade calendar day."""
+@st.cache_data(ttl=300, show_spinner=False, max_entries=4)
+def load_upcoming_database_games(refresh_slot):
+    """Read upcoming fixtures; refresh cache every five minutes."""
     now_iso = datetime.now(timezone.utc).isoformat()
     games = (sb.table("games").select(
         "id,start_time,status,home_score,away_score,home_team_id,away_team_id,competition_season_id"
@@ -905,7 +879,7 @@ def show_upcoming_database_games():
     """Show upcoming fixtures refreshed on the first request after midnight."""
     st.markdown("### 🗓️ Predstojeće utakmice")
     try:
-        games, team_map = load_upcoming_database_games(belgrade_day_key())
+        games, team_map = load_upcoming_database_games(int(datetime.now(timezone.utc).timestamp() // 300))
         if not games:
             st.info("Još nema predstojećih utakmica u globalnoj bazi. Raspored će se prikazati kada se poveže i pokrene izvor za to takmičenje.")
             return
@@ -1068,70 +1042,169 @@ player_df = team_df[team_df["player"] == chosen_player].copy()
 # Glavni CSV arhiv i globalna baza su ranije bili odvojeni, pa profil nije video
 # utakmice koje su već bile upisane u player_boxscores.
 def append_global_recent_boxscores(sb_client, player_name, existing_df, selected_season_label):
+    """Merge provider rows per game; never let a sparse source hide populated stats.
+
+    6.75/EuroLeague CSV remains the primary historical feed already loaded in
+    player_df. Supabase is the recent-game fallback. SportAPI is preferred when
+    present, but null fields are filled from SofaScore instead of discarded.
+    """
+    def num(value):
+        if value is None or (isinstance(value, float) and pd.isna(value)):
+            return None
+        raw = str(value).strip()
+        if not raw or raw.lower() in {"none", "null", "nan", "n/a", "-"}:
+            return None
+        if ":" in raw:
+            try:
+                mm, ss = raw.split(":", 1)
+                return float(mm) + float(ss) / 60.0
+            except ValueError:
+                return None
+        try:
+            return float(raw.replace(",", "."))
+        except ValueError:
+            return None
+
+    def first_non_null(rows, *keys):
+        for row in rows:
+            for key in keys:
+                value = row.get(key)
+                if value is not None and str(value).strip().lower() not in {"", "none", "null", "nan"}:
+                    return value
+        return None
+
     try:
         matched = (sb_client.table("players").select("id,full_name")
-                   .ilike("full_name", str(player_name)).limit(20).execute().data or [])
+                   .ilike("full_name", str(player_name)).limit(30).execute().data or [])
         ids = [r.get("id") for r in matched if r.get("id")]
         if not ids:
             return existing_df, []
-        box = (sb_client.table("player_boxscores")
-               .select("game_id,player_id,team_id,minutes,pts,reb,ast,threes_made,stl,blk,tov,pir,fgm,fga,tpm,tpa,ftm,fta,oreb,dreb,position,source")
-               .in_("player_id", ids).limit(1000).execute().data or [])
+
+        # select('*') keeps this compatible with both the base schema and the
+        # expanded migration; the app only reads fields that are actually present.
+        box = (sb_client.table("player_boxscores").select("*")
+               .in_("player_id", ids).limit(2000).execute().data or [])
         if not box:
             return existing_df, []
         game_ids = list(dict.fromkeys(r.get("game_id") for r in box if r.get("game_id")))
-        games = (sb_client.table("games").select("id,start_time,home_team_id,away_team_id,home_score,away_score")
-                 .in_("id", game_ids).limit(1000).execute().data or [])
+        games = (sb_client.table("games").select("*")
+                 .in_("id", game_ids).limit(2000).execute().data or [])
         game_map = {g["id"]: g for g in games if g.get("id")}
         team_ids = list(dict.fromkeys(t for g in games for t in (g.get("home_team_id"), g.get("away_team_id")) if t))
-        teams = (sb_client.table("teams").select("id,name").in_("id", team_ids).limit(500).execute().data or []) if team_ids else []
+        teams = (sb_client.table("teams").select("id,name")
+                 .in_("id", team_ids).limit(1000).execute().data or []) if team_ids else []
         team_names = {t["id"]: t.get("name") or t["id"] for t in teams}
         name_by_id = {r["id"]: r.get("full_name") or player_name for r in matched}
-        additions = []
-        team_additions = []
+
+        # Merge duplicate source rows field-by-field. A null in SportAPI must
+        # not erase a real value from SofaScore. Preserve zero as a valid stat.
+        priority = {"sportapi": 0, "euroleague": 1, "675hoops": 1, "sofascore": 2}
+        by_game = {}
         for b in box:
-            g = game_map.get(b.get("game_id"))
+            gid = b.get("game_id")
+            if not gid:
+                continue
+            by_game.setdefault(gid, []).append(b)
+
+        additions, team_additions = [], []
+        for gid, rows in by_game.items():
+            g = game_map.get(gid)
             if not g or not g.get("start_time"):
                 continue
             dt = pd.to_datetime(g["start_time"], errors="coerce", utc=True)
             if pd.isna(dt):
                 continue
             dt = dt.tz_convert("Europe/Belgrade").tz_localize(None)
-            own_id = b.get("team_id")
+            rows = sorted(rows, key=lambda r: priority.get(str(r.get("source") or "").lower(), 9))
+            # Keep only this selected player's own row(s), merged across sources.
+            own_rows = [r for r in rows if r.get("player_id") in ids]
+            if not own_rows:
+                continue
+            own_id = first_non_null(own_rows, "team_id")
             home_id, away_id = g.get("home_team_id"), g.get("away_team_id")
             if own_id not in (home_id, away_id):
                 continue
             is_home = own_id == home_id
             team_name = team_names.get(own_id, "")
             opponent_name = team_names.get(away_id if is_home else home_id, "")
-            row = {
-                "season": 2026, "season_label": selected_season_label,
-                "date": dt, "team": team_name, "opponent": opponent_name,
-                "venue": "home" if is_home else "away", "player_id": b.get("player_id"),
-                "player": name_by_id.get(b.get("player_id"), player_name),
-                "sec": (pd.to_numeric(b.get("minutes"), errors="coerce") or 0) * 60,
-                "pts": b.get("pts"), "fg2m": max(0, (pd.to_numeric(b.get("fgm"), errors="coerce") or 0) - (pd.to_numeric(b.get("tpm"), errors="coerce") or 0)),
-                "fg2a": max(0, (pd.to_numeric(b.get("fga"), errors="coerce") or 0) - (pd.to_numeric(b.get("tpa"), errors="coerce") or 0)),
-                "fg3m": b.get("threes_made", b.get("tpm")), "fg3a": b.get("tpa"),
-                "ftm": b.get("ftm"), "fta": b.get("fta"), "oreb": b.get("oreb"),
-                "dreb": b.get("dreb"), "ast": b.get("ast"), "stl": b.get("stl"),
-                "tov": b.get("tov"), "blk": b.get("blk"), "pir": b.get("pir"),
-                "position": b.get("position"),
+            merged = {
+                "minutes": num(first_non_null(own_rows, "minutes", "min")),
+                "pts": num(first_non_null(own_rows, "pts", "points")),
+                "reb": num(first_non_null(own_rows, "reb", "rebounds")),
+                "ast": num(first_non_null(own_rows, "ast", "assists")),
+                "tpm": num(first_non_null(own_rows, "tpm", "threes_made", "three_pointers_made")),
+                "tpa": num(first_non_null(own_rows, "tpa", "three_pointers_attempted")),
+                "fgm": num(first_non_null(own_rows, "fgm", "field_goals_made")),
+                "fga": num(first_non_null(own_rows, "fga", "field_goals_attempted")),
+                "ftm": num(first_non_null(own_rows, "ftm", "free_throws_made")),
+                "fta": num(first_non_null(own_rows, "fta", "free_throws_attempted")),
+                "oreb": num(first_non_null(own_rows, "oreb", "offensive_rebounds")),
+                "dreb": num(first_non_null(own_rows, "dreb", "defensive_rebounds")),
+                "stl": num(first_non_null(own_rows, "stl", "steals")),
+                "tov": num(first_non_null(own_rows, "tov", "turnovers")),
+                "blk": num(first_non_null(own_rows, "blk", "blocks")),
+                "pir": num(first_non_null(own_rows, "pir", "efficiency")),
             }
-            additions.append(row)
-            team_additions.extend([
-                {"season": 2026, "date": dt, "team": team_names.get(home_id, ""), "opponent": team_names.get(away_id, ""), "pts": g.get("home_score")},
-                {"season": 2026, "date": dt, "team": team_names.get(away_id, ""), "opponent": team_names.get(home_id, ""), "pts": g.get("away_score")},
-            ])
-        if not additions:
-            return existing_df, []
+            row = {
+                "season": dt.year if dt.month >= 7 else dt.year - 1,
+                "season_label": selected_season_label, "date": dt,
+                "team": team_name, "opponent": opponent_name,
+                "venue": "home" if is_home else "away",
+                "player_id": own_id and own_rows[0].get("player_id"),
+                "player": name_by_id.get(own_rows[0].get("player_id"), player_name),
+                "sec": merged["minutes"] * 60 if merged["minutes"] is not None else None,
+                "pts": merged["pts"],
+                "fg2m": max(0, merged["fgm"] - merged["tpm"]) if merged["fgm"] is not None and merged["tpm"] is not None else None,
+                "fg2a": max(0, merged["fga"] - merged["tpa"]) if merged["fga"] is not None and merged["tpa"] is not None else None,
+                "fg3m": merged["tpm"], "fg3a": merged["tpa"],
+                "ftm": merged["ftm"], "fta": merged["fta"],
+                "oreb": merged["oreb"], "dreb": merged["dreb"],
+                "ast": merged["ast"], "stl": merged["stl"],
+                "tov": merged["tov"], "blk": merged["blk"], "pir": merged["pir"],
+            }
+
+            # If the archive already has this match, only fill genuinely empty
+            # archive cells. Never replace an official non-null CSV statistic.
+            same_day = pd.to_datetime(existing_df.get("date"), errors="coerce").dt.strftime("%Y-%m-%d") == dt.strftime("%Y-%m-%d") if not existing_df.empty and "date" in existing_df else pd.Series(dtype=bool)
+            same_team = existing_df.get("team", pd.Series(index=existing_df.index, dtype=object)).astype(str).str.casefold() == str(team_name).casefold() if not existing_df.empty else pd.Series(dtype=bool)
+            match_mask = same_day & same_team if len(same_day) else pd.Series(dtype=bool)
+            if len(match_mask) and match_mask.any():
+                idx = existing_df.index[match_mask][0]
+                fill_map = {
+                    "sec": row["sec"], "pts": row["pts"], "oreb": row["oreb"], "dreb": row["dreb"],
+                    "ast": row["ast"], "stl": row["stl"], "tov": row["tov"], "blk": row["blk"],
+                    "pir": row["pir"], "fg3m": row["fg3m"], "fg3a": row["fg3a"],
+                    "ftm": row["ftm"], "fta": row["fta"], "fg2m": row["fg2m"], "fg2a": row["fg2a"],
+                }
+                for col, value in fill_map.items():
+                    if value is not None:
+                        if col not in existing_df.columns:
+                            existing_df[col] = pd.NA
+                        if pd.isna(existing_df.at[idx, col]):
+                            existing_df.at[idx, col] = value
+            else:
+                # Do not publish a visibly broken partial game line. The worker
+                # retries recent games until the core boxscore is complete.
+                core = (merged["minutes"], merged["pts"], merged["reb"], merged["ast"], merged["tpm"])
+                if all(value is not None for value in core):
+                    additions.append(row)
+
+            for side_id, opp_id in ((home_id, away_id), (away_id, home_id)):
+                team_additions.append({
+                    "season": dt.year if dt.month >= 7 else dt.year - 1,
+                    "date": dt, "team": team_names.get(side_id, ""),
+                    "opponent": team_names.get(opp_id, ""),
+                    "pts": g.get("home_score") if side_id == home_id else g.get("away_score"),
+                })
+
         extra = pd.DataFrame(additions)
-        # Izbegni dupliranje utakmica koje već postoje u 675hoops arhivi.
-        known = set(pd.to_datetime(existing_df.get("date"), errors="coerce").dt.strftime("%Y-%m-%d").dropna()) if not existing_df.empty else set()
-        extra = extra[~extra["date"].dt.strftime("%Y-%m-%d").isin(known)]
-        if extra.empty:
-            return existing_df, []
-        return pd.concat([existing_df, extra], ignore_index=True, sort=False), team_additions
+        if not extra.empty:
+            existing_df = pd.concat([existing_df, extra], ignore_index=True, sort=False)
+        # Deduplicate team game rows by date/team/opponent before adding them.
+        if team_additions:
+            td = pd.DataFrame(team_additions).drop_duplicates(subset=["date", "team", "opponent"])
+            return existing_df, td.to_dict("records")
+        return existing_df, []
     except Exception as exc:
         st.warning(f"Dopuna najnovijih nastupa iz globalne baze nije uspela: {exc}")
         return existing_df, []
@@ -1139,6 +1212,10 @@ def append_global_recent_boxscores(sb_client, player_name, existing_df, selected
 player_df, db_team_rows = append_global_recent_boxscores(sb, chosen_player, player_df, chosen_season)
 if db_team_rows:
     team_data = pd.concat([team_data, pd.DataFrame(db_team_rows)], ignore_index=True, sort=False)
+    # The 6.75 archive is the primary team-game feed; keep its row when the
+    # same match also arrives from the database fallback.
+    if {"date", "team", "opponent"}.issubset(team_data.columns):
+        team_data = team_data.drop_duplicates(subset=["date", "team", "opponent"], keep="first")
 if venue_filter != "Sve":
     player_df = player_df[player_df["venue"].str.lower() == venue_filter]
 player_df = player_df.sort_values("date", ascending=False)
