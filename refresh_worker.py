@@ -5,6 +5,7 @@ The v3 marker triggers a one-time full-season boxscore/DNP backfill.
 Finished games are then skipped only after v3 rows exist for that game.
 """
 import logging
+import json
 import re
 import unicodedata
 import os
@@ -27,7 +28,7 @@ if not all([API_KEY, SB_URL, SB_SERVICE]):
 API = "https://sportapi.ai/api/basketball"
 HEADERS = {"X-Api-Key": API_KEY}
 SOURCE = "sportapi"
-INGESTION_VERSION = "v4_teammate_absence_backfill"
+INGESTION_VERSION = "v3_shooting_dnp_backfill"
 sb = create_client(SB_URL, SB_SERVICE)
 
 
@@ -83,31 +84,12 @@ def is_euroleague(league):
 
 
 def already_has_current_boxscore(game_id):
-    """Skip only when this version has rows for both teams, not just one player."""
-    game_key = f"sportapi:game:{game_id}"
-    game_result = (sb.table("games").select("home_team_id,away_team_id")
-                   .eq("id", game_key).limit(1).execute())
-    if not game_result.data:
-        return False
-    game = game_result.data[0]
-    expected_teams = {game.get("home_team_id"), game.get("away_team_id")} - {None}
-    if len(expected_teams) != 2:
-        return False
-
-    result = (sb.table("player_boxscores").select("player_id,team_id")
-              .eq("game_id", game_key)
+    """Skip only after this version's expanded player rows were ingested."""
+    result = (sb.table("player_boxscores").select("player_id")
+              .eq("game_id", f"sportapi:game:{game_id}")
               .eq("ingestion_version", INGESTION_VERSION)
-              .limit(100).execute())
-    rows = result.data or []
-    counts = {team_id: set() for team_id in expected_teams}
-    for row in rows:
-        team_id, player_id = row.get("team_id"), row.get("player_id")
-        if team_id in counts and player_id:
-            counts[team_id].add(player_id)
-
-    # A real basketball game must have at least five player records per side.
-    # This prevents a single partial row from permanently marking a game done.
-    return all(len(counts[team_id]) >= 5 for team_id in expected_teams)
+              .limit(1).execute())
+    return bool(result.data)
 
 
 def as_number(value):
@@ -497,17 +479,35 @@ def run_basketnews_availability_archive():
     )
 
 def main():
-    # GitHub Actions scheduled jobs run in UTC and may start later than the
-    # requested cron time. Do not gate ingestion on the local clock hour: a
-    # delayed run (for example 02:02 in Belgrade) must still refresh results.
-    # Repeated scheduled runs are safe because game/player rows are upserted,
-    # and already_has_current_boxscore() skips games only after complete rows
-    # for both teams exist for this ingestion version.
+    # GitHub cron is UTC. The workflow has 22:00 and 23:00 UTC triggers;
+    # select the trigger matching Belgrade's current UTC offset. This remains
+    # correct if GitHub starts the job late (e.g. at 02:02 local time).
+    # Manual workflow_dispatch runs are always allowed.
     event_name = os.environ.get("GITHUB_EVENT_NAME", "")
     local_now = datetime.now(ZoneInfo("Europe/Belgrade"))
     if event_name == "schedule":
-        logging.info("Scheduled EuroLeague refresh accepted; Belgrade local time is %s",
-                     local_now.isoformat())
+        scheduled_cron = None
+        event_path = os.environ.get("GITHUB_EVENT_PATH")
+        if event_path and os.path.exists(event_path):
+            try:
+                with open(event_path, "r", encoding="utf-8") as event_file:
+                    scheduled_cron = json.load(event_file).get("schedule")
+            except (OSError, ValueError, AttributeError):
+                logging.warning("Could not read GitHub schedule metadata; applying safe time guard")
+        expected_cron_hour = "23" if local_now.utcoffset() == timedelta(hours=1) else "22"
+        is_correct_dst_trigger = scheduled_cron in (None, f"0 {expected_cron_hour} * * *")
+        if not is_correct_dst_trigger:
+            logging.info(
+                "Skipping non-midnight DST trigger %r; Belgrade time is %s (UTC offset %s)",
+                scheduled_cron, local_now.isoformat(), local_now.utcoffset(),
+            )
+            return
+        logging.info(
+            "Accepted daily scheduled refresh (trigger %r); Belgrade time is %s",
+            scheduled_cron, local_now.isoformat(),
+        )
+    elif event_name == "workflow_dispatch":
+        logging.info("Manual refresh requested; bypassing automatic schedule guard")
 
     leagues = get("/leagues").get("data", []) or []
     euro_leagues = [league for league in leagues if is_euroleague(league)]
@@ -597,7 +597,11 @@ def main():
             "home_score": home.get("score"), "away_score": away.get("score"),
             "status": game.get("status"), "source": SOURCE,
         })
-        if str(game.get("status", "")).upper() in ("FT", "AOT") and game.get("has_boxscore"):
+        game_status = str(game.get("status", "")).strip().upper().replace(" ", "_")
+        finished_statuses = {"FT", "AOT", "FINISHED", "AFTER_OVERTIME", "ENDED", "COMPLETED"}
+        if game_status in finished_statuses:
+            # Do not rely on has_boxscore: that flag can lag behind the final
+            # result. Try the player endpoint and log an empty response for retry.
             finished.append(game)
 
     upsert("competitions", competition_rows)
@@ -609,7 +613,21 @@ def main():
     player_rows, box_rows = [], []
     fetched_games = skipped_games = dnp_count = 0
     for game in finished:
-        if already_has_current_boxscore(game["id"]):
+        # Always retry recent finished games. Providers can publish final scores
+        # before player boxscores, and a partial earlier response must not
+        # permanently suppress a later complete fetch. Older v3 games are skipped.
+        start_value = game.get("start") or game.get("date")
+        is_recent_game = True
+        if start_value:
+            try:
+                start_dt = datetime.fromisoformat(str(start_value).replace("Z", "+00:00"))
+                if start_dt.tzinfo is None:
+                    start_dt = start_dt.replace(tzinfo=ZoneInfo("UTC"))
+                game_day = start_dt.astimezone(ZoneInfo("Europe/Belgrade")).date()
+                is_recent_game = (local_now.date() - game_day).days <= 10
+            except (TypeError, ValueError):
+                logging.warning("Could not parse finished game date %r for game %s; retrying boxscore", start_value, game.get("id"))
+        if not is_recent_game and already_has_current_boxscore(game["id"]):
             skipped_games += 1
             continue
 
