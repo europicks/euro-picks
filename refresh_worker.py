@@ -93,7 +93,39 @@ def already_has_current_boxscore(game_id):
 
 
 def as_number(value):
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    """Parse provider numbers without turning missing values into zero.
+
+    SportAPI normally returns numeric values, but some feeds serialize stats as
+    strings. Minutes may also arrive as MM:SS. Keep nulls null; zero is a real stat.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    raw = str(value).strip()
+    if not raw or raw.lower() in {"none", "null", "n/a", "-"}:
+        return None
+    if ":" in raw:
+        parts = raw.split(":")
+        try:
+            if len(parts) == 2:
+                return float(parts[0]) + float(parts[1]) / 60.0
+        except ValueError:
+            return None
+    raw = raw.replace(",", ".")
+    match = re.search(r"-?\d+(?:\.\d+)?", raw)
+    try:
+        return float(match.group()) if match else None
+    except (TypeError, ValueError):
+        return None
+
+
+def first_stat(row, *keys):
+    """Read the first present provider alias; preserve explicit zero values."""
+    for key in keys:
+        if isinstance(row, dict) and row.get(key) is not None:
+            return as_number(row.get(key))
+    return None
 
 
 
@@ -136,8 +168,17 @@ def sofa_num(value):
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return value
-    match = re.search(r"-?\d+(?:\.\d+)?", str(value))
+        return float(value)
+    raw = str(value).strip()
+    if not raw or raw.lower() in {"none", "null", "n/a", "-"}:
+        return None
+    if ":" in raw:
+        try:
+            mm, ss = raw.split(":", 1)
+            return float(mm) + float(ss) / 60.0
+        except ValueError:
+            return None
+    match = re.search(r"-?\d+(?:\.\d+)?", raw.replace(",", "."))
     return float(match.group()) if match else None
 
 
@@ -478,207 +519,6 @@ def run_basketnews_availability_archive():
         len(rows), len(out_rows), current_round, archived_rounds, archived_statuses
     )
 
-
-# --- Official EuroLeague boxscore fallback (public league API) ---
-EUROLEAGUE_API = "https://api-live.euroleague.net/v2"
-EUROLEAGUE_HEADERS = {"Accept": "application/json", "User-Agent": "Mozilla/5.0 EURO-PICKS/1.0"}
-EUROLEAGUE_VERSION = "euroleague_official_v1"
-
-
-def euroleague_get(path, params=None):
-    response = requests.get(EUROLEAGUE_API + path, params=params,
-                            headers=EUROLEAGUE_HEADERS, timeout=(10, 40))
-    response.raise_for_status()
-    return response.json()
-
-
-def euro_norm(value):
-    value = unicodedata.normalize("NFKD", str(value or ""))
-    value = "".join(c for c in value if not unicodedata.combining(c))
-    return re.sub(r"[^a-z0-9]", "", value.lower())
-
-
-def euro_num(value):
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return value
-    if isinstance(value, str):
-        value = value.strip()
-        if not value or value in ("-", "--"):
-            return None
-        if ":" in value:
-            try:
-                mm, ss = value.split(":", 1)
-                return int(mm) + int(ss) / 60
-            except (ValueError, TypeError):
-                return None
-        match = re.search(r"-?\d+(?:\.\d+)?", value)
-        return float(match.group()) if match else None
-    return None
-
-
-def euro_pick(source, *names):
-    """Read a stat field from either a flat or nested official boxscore row."""
-    if not isinstance(source, dict):
-        return None
-    normalized = {re.sub(r"[^a-z0-9]", "", str(k).lower()): v for k, v in source.items()}
-    for name in names:
-        key = re.sub(r"[^a-z0-9]", "", name.lower())
-        if key in normalized:
-            return euro_num(normalized[key])
-    return None
-
-
-def euro_official_player_row(game_id, player_id, team_id, raw):
-    person = raw.get("person") or raw.get("player") or raw.get("personInfo") or {}
-    stats = raw.get("statistics") or raw.get("stats") or raw
-    minutes = euro_pick(stats, "timePlayed", "minutes", "min", "playTime")
-    p2m = euro_pick(stats, "twoPointersMade", "twoPointFieldGoalsMade", "fieldGoalsMade2", "twoPM")
-    p2a = euro_pick(stats, "twoPointersAttempted", "twoPointFieldGoalsAttempted", "fieldGoalsAttempted2", "twoPA")
-    p3m = euro_pick(stats, "threePointersMade", "threePointFieldGoalsMade", "fieldGoalsMade3", "threePM")
-    p3a = euro_pick(stats, "threePointersAttempted", "threePointFieldGoalsAttempted", "fieldGoalsAttempted3", "threePA")
-    fgm = euro_pick(stats, "fieldGoalsMade", "fgm")
-    fga = euro_pick(stats, "fieldGoalsAttempted", "fga")
-    if fgm is None and p2m is not None and p3m is not None:
-        fgm = p2m + p3m
-    if fga is None and p2a is not None and p3a is not None:
-        fga = p2a + p3a
-    return {
-        "game_id": game_id, "player_id": player_id, "team_id": team_id,
-        "minutes": minutes,
-        "pts": euro_pick(stats, "points", "pts"),
-        "reb": euro_pick(stats, "totalRebounds", "rebounds", "reb"),
-        "ast": euro_pick(stats, "assists", "ast"),
-        "threes_made": p3m, "stl": euro_pick(stats, "steals", "stl"),
-        "blk": euro_pick(stats, "blocks", "blk"), "tov": euro_pick(stats, "turnovers", "tov"),
-        "pir": euro_pick(stats, "valuation", "pir", "efficiency"),
-        "fgm": fgm, "fga": fga, "tpm": p3m, "tpa": p3a,
-        "ftm": euro_pick(stats, "freeThrowsMade", "freeThrowMade", "ftm"),
-        "fta": euro_pick(stats, "freeThrowsAttempted", "freeThrowAttempted", "fta"),
-        "oreb": euro_pick(stats, "offensiveRebounds", "reboundsOffensive", "oreb"),
-        "dreb": euro_pick(stats, "defensiveRebounds", "reboundsDefensive", "dreb"),
-        "pf": euro_pick(stats, "foulsCommitted", "personalFouls", "fouls", "pf"),
-        "plus_minus": euro_pick(stats, "plusMinus", "plus_minus"),
-        "starter": raw.get("starter"), "position": person.get("position"),
-        "jersey": person.get("jersey") or person.get("dorsal"),
-        "dnp_reason": None, "ingestion_version": EUROLEAGUE_VERSION,
-        # Keep the canonical source key so the app can read these rows without
-        # needing a frontend migration. Official data overwrites missing API stats.
-        "source": SOURCE,
-    }
-
-
-def run_official_euroleague_boxscores(local_now):
-    """Fill missing/empty player boxscores from EuroLeague's own public API."""
-    season_code = f"E{local_now.year}"
-    try:
-        payload = euroleague_get(f"/competitions/E/seasons/{season_code}/games")
-    except Exception as exc:
-        logging.exception("Official EuroLeague games feed unavailable (%s): %s", season_code, exc)
-        return
-    official_games = payload.get("data", []) if isinstance(payload, dict) else payload
-    if not isinstance(official_games, list):
-        logging.warning("Official EuroLeague games feed had unexpected shape: %s", type(official_games).__name__)
-        return
-
-    db_games = (sb.table("games").select("id,start_time,home_team_id,away_team_id,status")
-                .gte("start_time", (local_now - timedelta(days=12)).astimezone(timezone.utc).isoformat())
-                .lte("start_time", (local_now + timedelta(days=2)).astimezone(timezone.utc).isoformat())
-                .limit(500).execute().data or [])
-    team_ids = list({x for g in db_games for x in (g.get("home_team_id"), g.get("away_team_id")) if x})
-    teams = sb.table("teams").select("id,name").in_("id", team_ids).limit(1000).execute().data or [] if team_ids else []
-    team_names = {x["id"]: euro_norm(x.get("name")) for x in teams}
-    player_records = sb.table("players").select("id,full_name").limit(10000).execute().data or []
-    player_by_name = {}
-    for player in player_records:
-        key = euro_norm(player.get("full_name"))
-        if key:
-            player_by_name.setdefault(key, player["id"])
-
-    def team_code(game, side):
-        obj = game.get(side) or game.get("local" if side == "home" else "road") or {}
-        return euro_norm(obj.get("name") or obj.get("clubName") or obj.get("code") or obj.get("clubCode"))
-
-    def game_day(game):
-        raw_date = game.get("date") or game.get("dateTime") or game.get("utcDate") or game.get("startDate")
-        if not raw_date:
-            return None
-        try:
-            dt = datetime.fromisoformat(str(raw_date).replace("Z", "+00:00"))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return dt.astimezone(ZoneInfo("Europe/Belgrade")).date()
-        except ValueError:
-            return None
-
-    fetched = written = unmatched = 0
-    box_rows, new_players = [], []
-    for official in official_games:
-        code = official.get("gameCode") or official.get("gamecode") or official.get("code")
-        if code is None:
-            continue
-        day = game_day(official)
-        home_name, away_name = team_code(official, "home"), team_code(official, "away")
-        if not day or not home_name or not away_name:
-            continue
-        candidates = []
-        for db_game in db_games:
-            try:
-                dt = datetime.fromisoformat(str(db_game["start_time"]).replace("Z", "+00:00"))
-                db_day = dt.astimezone(ZoneInfo("Europe/Belgrade")).date()
-            except (KeyError, ValueError, TypeError):
-                continue
-            if db_day != day:
-                continue
-            dh, da = team_names.get(db_game.get("home_team_id"), ""), team_names.get(db_game.get("away_team_id"), "")
-            if (home_name in dh or dh in home_name) and (away_name in da or da in away_name):
-                candidates.append((2, db_game))
-            elif (home_name in da or da in home_name) and (away_name in dh or dh in away_name):
-                candidates.append((1, db_game))
-        if not candidates:
-            unmatched += 1
-            continue
-        db_game = sorted(candidates, key=lambda x: x[0], reverse=True)[0][1]
-        game_id = db_game["id"]
-        try:
-            stats_payload = euroleague_get(f"/competitions/E/seasons/{season_code}/games/{code}/stats")
-        except Exception as exc:
-            logging.warning("Official EuroLeague boxscore unavailable for gameCode=%s: %s", code, exc)
-            continue
-        sides = stats_payload if isinstance(stats_payload, dict) else {}
-        game_rows = []
-        for side_key, db_team_key in (("local", "home_team_id"), ("road", "away_team_id")):
-            side = sides.get(side_key) or {}
-            team_id = db_game.get(db_team_key)
-            for raw in side.get("players", []) or []:
-                person = raw.get("person") or raw.get("player") or raw.get("personInfo") or {}
-                name = person.get("name") or raw.get("name") or raw.get("playerName")
-                if not name:
-                    continue
-                player_id = player_by_name.get(euro_norm(name))
-                if not player_id:
-                    source_id = person.get("code") or person.get("id") or euro_norm(name)
-                    player_id = f"euroleague:player:{source_id}"
-                    player_by_name[euro_norm(name)] = player_id
-                    new_players.append({"id": player_id, "full_name": name,
-                                        "source": "euroleague_official", "source_player_id": str(source_id)})
-                game_rows.append(euro_official_player_row(game_id, player_id, team_id, raw))
-        if game_rows:
-            box_rows.extend(game_rows)
-            fetched += 1
-            logging.info("Official EuroLeague boxscore gameCode=%s -> %s: %d player rows", code, game_id, len(game_rows))
-        else:
-            logging.warning("Official EuroLeague boxscore gameCode=%s returned no player rows", code)
-        time.sleep(0.25)
-
-    if new_players:
-        upsert("players", new_players)
-    if box_rows:
-        upsert("player_boxscores", box_rows, "game_id,player_id,source")
-        written = len(deduplicate(box_rows, "game_id,player_id,source"))
-    logging.info("Official EuroLeague fallback: %d games fetched, %d player rows upserted, %d games unmatched", fetched, written, unmatched)
-
 def main():
     # GitHub cron is UTC. The workflow has 22:00 and 23:00 UTC triggers;
     # select the trigger matching Belgrade's current UTC offset. This remains
@@ -686,7 +526,7 @@ def main():
     # Manual workflow_dispatch runs are always allowed.
     event_name = os.environ.get("GITHUB_EVENT_NAME", "")
     local_now = datetime.now(ZoneInfo("Europe/Belgrade"))
-    if event_name == "schedule":
+    if event_name == "schedule" and os.environ.get("ALLOW_SCHEDULED_REFRESH") != "1":
         scheduled_cron = None
         event_path = os.environ.get("GITHUB_EVENT_PATH")
         if event_path and os.path.exists(event_path):
@@ -722,9 +562,11 @@ def main():
     today = local_now.date()
     # Scheduled games use a short rolling window. Finished games are read for
     # the whole current season so the v3 marker can repair historical gaps once.
+    # Keep a meaningful forward fixture horizon, not just the next 48 hours.
+    # Past dates are retained for delayed final scores and corrected boxscores.
     wanted_dates = {
         (today + timedelta(days=offset)).isoformat()
-        for offset in range(-7, 3)
+        for offset in range(-10, 61)
     }
     games_by_id = {}
 
@@ -862,25 +704,25 @@ def main():
                     "game_id": f"sportapi:game:{game['id']}",
                     "player_id": player_key,
                     "team_id": f"sportapi:team:{team_id}" if team_id is not None else None,
-                    "minutes": as_number(line.get("minutes")),
-                    "pts": as_number(line.get("pts")),
-                    "reb": as_number(line.get("reb")),
-                    "ast": as_number(line.get("ast")),
-                    "threes_made": as_number(line.get("tpm")),
-                    "stl": as_number(line.get("stl")),
-                    "blk": as_number(line.get("blk")),
-                    "tov": as_number(line.get("tov")),
-                    "pir": None,
-                    "fgm": as_number(line.get("fgm")),
-                    "fga": as_number(line.get("fga")),
-                    "tpm": as_number(line.get("tpm")),
-                    "tpa": as_number(line.get("tpa")),
-                    "ftm": as_number(line.get("ftm")),
-                    "fta": as_number(line.get("fta")),
-                    "oreb": as_number(line.get("oreb")),
-                    "dreb": as_number(line.get("dreb")),
-                    "pf": as_number(line.get("pf")),
-                    "plus_minus": as_number(line.get("plus_minus")),
+                    "minutes": first_stat(line, "minutes", "min", "minutes_played"),
+                    "pts": first_stat(line, "pts", "points"),
+                    "reb": first_stat(line, "reb", "rebounds", "total_rebounds"),
+                    "ast": first_stat(line, "ast", "assists"),
+                    "threes_made": first_stat(line, "tpm", "three_pointers_made", "threePointersMade"),
+                    "stl": first_stat(line, "stl", "steals"),
+                    "blk": first_stat(line, "blk", "blocks"),
+                    "tov": first_stat(line, "tov", "turnovers"),
+                    "pir": first_stat(line, "pir", "efficiency"),
+                    "fgm": first_stat(line, "fgm", "field_goals_made"),
+                    "fga": first_stat(line, "fga", "field_goals_attempted"),
+                    "tpm": first_stat(line, "tpm", "three_pointers_made", "threePointersMade"),
+                    "tpa": first_stat(line, "tpa", "three_pointers_attempted", "threePointersAttempted"),
+                    "ftm": first_stat(line, "ftm", "free_throws_made"),
+                    "fta": first_stat(line, "fta", "free_throws_attempted"),
+                    "oreb": first_stat(line, "oreb", "offensive_rebounds"),
+                    "dreb": first_stat(line, "dreb", "defensive_rebounds"),
+                    "pf": first_stat(line, "pf", "personal_fouls"),
+                    "plus_minus": first_stat(line, "plus_minus", "plusMinus"),
                     "starter": line.get("starter"),
                     "position": player.get("position"),
                     "jersey": player.get("jersey"),
@@ -890,10 +732,21 @@ def main():
                 })
 
         if game_rows_for_box:
+            # A game is marked as fully ingested only when every played line has
+            # the core stats needed by the app. Incomplete games remain retryable.
+            complete_game = all(
+                bool(row.get("dnp_reason")) or all(row.get(k) is not None for k in
+                    ("minutes", "pts", "reb", "ast", "tpm"))
+                for row in game_rows_for_box
+            )
+            if not complete_game:
+                for row in game_rows_for_box:
+                    row["ingestion_version"] = None
+                logging.warning("Game %s returned a partial boxscore; it will be retried", game["id"])
             box_rows.extend(game_rows_for_box)
             fetched_games += 1
             dnp_count += game_dnp
-            logging.info("Game %s: %d player rows, %d DNP", game["id"], len(game_rows_for_box), game_dnp)
+            logging.info("Game %s: %d player rows, %d DNP, complete=%s", game["id"], len(game_rows_for_box), game_dnp, complete_game)
         else:
             logging.warning("No player rows returned for game %s; it may be retried tomorrow", game["id"])
 
@@ -901,11 +754,6 @@ def main():
     upsert("player_boxscores", box_rows, "game_id,player_id,source")
     logging.info("Fetched expanded boxscores for %d games; skipped %d already %s games", fetched_games, skipped_games, INGESTION_VERSION)
     logging.info("Upserted %d player rows; DNP rows: %d", len(deduplicate(player_rows, "id")), dnp_count)
-
-    try:
-        run_official_euroleague_boxscores(local_now)
-    except Exception as exc:
-        logging.exception("Official EuroLeague boxscore fallback failed; continuing: %s", exc)
 
     try:
         run_sofascore_enrichment()
